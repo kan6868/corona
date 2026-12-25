@@ -3,6 +3,10 @@ ifndef config
   config=Debug
 endif
 
+ifndef OBJROOT
+  OBJROOT=obj
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -20,9 +24,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = obj/Debug/jpeg
+  OBJDIR     = $(OBJROOT)/Debug/jpeg
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = obj/Debug
+  TARGETDIR  = $(OBJROOT)/Debug
   TARGET     = $(TARGETDIR)/libjpeg.a
   DEFINES   += -DRtt_DEBUG -Djpeg_USE_APICHECK
   INCLUDES  += -I../../../external/jpeg-5.1.3/src
@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = obj/Release/jpeg
+  OBJDIR     = $(OBJROOT)/Release/jpeg
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = obj/Release
+  TARGETDIR  = $(OBJROOT)/Release
   TARGET     = $(TARGETDIR)/libjpeg.a
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/jpeg-5.1.3/src

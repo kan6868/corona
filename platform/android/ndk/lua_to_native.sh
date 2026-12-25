@@ -63,10 +63,14 @@ then
 	echo "Compiling $SRC_PATH to $DST_DIR/$SRCNAME.cpp"
 	pushd "$path/../../../bin" > /dev/null
 
-	LU_PATH=$TEMP_DIR/$SRCNAME.lu
-	mac/lua rcc.lua -c mac -O$LUA_BUILD_TYPE -o "$LU_PATH" "$SRC_PATH"
+	# Directory holding the lua/luac that can run on this machine. Defaults to the macOS binaries.
+	# Set SOLAR2D_HOST_LUA_DIR to an absolute path to build on another OS.
+	HOST_LUA_DIR="${SOLAR2D_HOST_LUA_DIR:-mac}"
 
-	mac/lua -epackage.path="[[mac/loop/?.lua]]" mac/loop/precompiler.constant.lua -d "$DST_DIR" -o "$SRCNAME" -l "$LU_PATH" -n -m "$MODULE_NAME" "$SRCNAME"
+	LU_PATH=$TEMP_DIR/$SRCNAME.lu
+	"$HOST_LUA_DIR/lua" rcc.lua -c "$HOST_LUA_DIR" -O$LUA_BUILD_TYPE -o "$LU_PATH" "$SRC_PATH"
+
+	"$HOST_LUA_DIR/lua" -epackage.path="[[../external/loop-2.3-beta/lua/?.lua]]" ../external/loop-2.3-beta/lua/precompiler.constant.lua -d "$DST_DIR" -o "$SRCNAME" -l "$LU_PATH" -n -m "$MODULE_NAME" "$SRCNAME"
 
 	popd > /dev/null
 

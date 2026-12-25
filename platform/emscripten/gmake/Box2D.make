@@ -3,6 +3,10 @@ ifndef config
   config=Debug
 endif
 
+ifndef OBJROOT
+  OBJROOT=obj
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -20,9 +24,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = obj/Debug/Box2D
+  OBJDIR     = $(OBJROOT)/Debug/Box2D
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = obj/Debug
+  TARGETDIR  = $(OBJROOT)/Debug
   TARGET     = $(TARGETDIR)/libBox2D.a
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
   INCLUDES  += -I../../../external/Box2D
@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = obj/Release/Box2D
+  OBJDIR     = $(OBJROOT)/Release/Box2D
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = obj/Release
+  TARGETDIR  = $(OBJROOT)/Release
   TARGET     = $(TARGETDIR)/libBox2D.a
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/Box2D

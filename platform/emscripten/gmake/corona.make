@@ -3,6 +3,10 @@ ifndef config
   config=Debug
 endif
 
+ifndef OBJROOT
+  OBJROOT=obj
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -20,9 +24,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = obj/Debug/corona
+  OBJDIR     = $(OBJROOT)/Debug/corona
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = obj/Debug
+  TARGETDIR  = $(OBJROOT)/Debug
   TARGET     = $(TARGETDIR)/libcorona.a
   TARGET_JS  = $(TARGETDIR)/libcorona.js
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
@@ -32,9 +36,9 @@ ifeq ($(config),Debug)
   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
   ALL_LDFLAGS   += $(LDFLAGS) -L../../../Build/gmake/bin/Debug
-#  LDDEPS    += obj/Debug/libBox2D.a obj/Debug/libRenderer.a obj/Debug/liblfs.a obj/Debug/liblpeg.a obj/Debug/liblua.a obj/Debug/libratatouille.a obj/Debug/librtt.a obj/Debug/libz.a obj/Debug/libjpeg.a obj/Debug/libpng.a
+#  LDDEPS    += $(OBJROOT)/Debug/libBox2D.a $(OBJROOT)/Debug/libRenderer.a $(OBJROOT)/Debug/liblfs.a $(OBJROOT)/Debug/liblpeg.a $(OBJROOT)/Debug/liblua.a $(OBJROOT)/Debug/libratatouille.a $(OBJROOT)/Debug/librtt.a $(OBJROOT)/Debug/libz.a $(OBJROOT)/Debug/libjpeg.a $(OBJROOT)/Debug/libpng.a
 #  LIBS      += $(LDDEPS)
-  LINKCMD    = $(AR) -rcs $(TARGET) obj/Debug/libBox2D.a obj/Debug/libRenderer.a obj/Debug/liblfs.a obj/Debug/liblpeg.a obj/Debug/liblua.a obj/Debug/libratatouille.a obj/Debug/librtt.a obj/Debug/libz.a obj/Debug/libjpeg.a obj/Debug/libpng.a
+  LINKCMD    = $(AR) -rcs $(TARGET) $(OBJROOT)/Debug/libBox2D.a $(OBJROOT)/Debug/libRenderer.a $(OBJROOT)/Debug/liblfs.a $(OBJROOT)/Debug/liblpeg.a $(OBJROOT)/Debug/liblua.a $(OBJROOT)/Debug/libratatouille.a $(OBJROOT)/Debug/librtt.a $(OBJROOT)/Debug/libz.a $(OBJROOT)/Debug/libjpeg.a $(OBJROOT)/Debug/libpng.a
   #LINKCMD    = $(CXX) -g -o $(TARGET) $(RESOURCES) $(ARCH) $(ALL_LDFLAGS) $(LIBS)
   define PREBUILDCMDS
   endef
@@ -46,9 +50,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = obj/Release/corona
+  OBJDIR     = $(OBJROOT)/Release/corona
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = obj/Release
+  TARGETDIR  = $(OBJROOT)/Release
   TARGET     = $(TARGETDIR)/libcorona.a
   TARGET_JS  = $(TARGETDIR)/libcorona.js
   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
@@ -58,9 +62,9 @@ ifeq ($(config),Release)
   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
   ALL_LDFLAGS   += $(LDFLAGS) -L../../../Build/gmake/bin/Release -Wl,-x
-#  LDDEPS    += obj/Debug/libBox2D.a obj/Debug/libRenderer.a obj/Debug/liblfs.a obj/Debug/liblpeg.a obj/Debug/liblua.a obj/Debug/libratatouille.a obj/Debug/librtt.a obj/Debug/libz.a obj/Debug/libjpeg.a obj/Debug/libpng.a
+#  LDDEPS    += $(OBJROOT)/Debug/libBox2D.a $(OBJROOT)/Debug/libRenderer.a $(OBJROOT)/Debug/liblfs.a $(OBJROOT)/Debug/liblpeg.a $(OBJROOT)/Debug/liblua.a $(OBJROOT)/Debug/libratatouille.a $(OBJROOT)/Debug/librtt.a $(OBJROOT)/Debug/libz.a $(OBJROOT)/Debug/libjpeg.a $(OBJROOT)/Debug/libpng.a
 #  LIBS      += $(LDDEPS)
-  LINKCMD    = $(AR) -rcs $(TARGET) obj/Release/libBox2D.a obj/Release/libRenderer.a obj/Release/liblfs.a obj/Release/liblpeg.a obj/Release/liblua.a obj/Release/libratatouille.a obj/Release/librtt.a obj/Release/libz.a obj/Release/libjpeg.a obj/Release/libpng.a
+  LINKCMD    = $(AR) -rcs $(TARGET) $(OBJROOT)/Release/libBox2D.a $(OBJROOT)/Release/libRenderer.a $(OBJROOT)/Release/liblfs.a $(OBJROOT)/Release/liblpeg.a $(OBJROOT)/Release/liblua.a $(OBJROOT)/Release/libratatouille.a $(OBJROOT)/Release/librtt.a $(OBJROOT)/Release/libz.a $(OBJROOT)/Release/libjpeg.a $(OBJROOT)/Release/libpng.a
   #LINKCMD    = $(CXX) -O2 -o $(TARGET) $(RESOURCES) $(ARCH) $(ALL_LDFLAGS) $(LIBS)
   define PREBUILDCMDS
   endef

@@ -1,0 +1,11 @@
+settings =
+{
+	orientation = { default = "portrait", supported = { "portrait" } },
+	plugins =
+	{
+		-- Built with "build_plugin ... --package" and copied to
+		-- Solar2DPlugins/com.solar2d.samples/plugin.samplec/web/data.tgz
+		["plugin.samplec"] = { publisherId = "com.solar2d.samples" },
+		["plugin.samplecpp"] = { publisherId = "com.solar2d.samples" },
+	},
+}
