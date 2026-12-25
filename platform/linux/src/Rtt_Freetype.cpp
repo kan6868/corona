@@ -56,15 +56,21 @@ namespace Rtt
 	//	glyph provider implementation
 	//
 
-	static smart_ptr<glyph_freetype_provider> sGlyphProvider;
+	// Never destroyed: when os.exit() is called, the app object may only get destroyed
+	// after this file's static objects, and it still calls setGlyphProvider( NULL ).
+	static smart_ptr<glyph_freetype_provider>& sharedGlyphProvider()
+	{
+		static smart_ptr<glyph_freetype_provider>* sProvider = new smart_ptr<glyph_freetype_provider>();
+		return *sProvider;
+	}
 
 	glyph_freetype_provider* getGlyphProvider()
 	{
-		return sGlyphProvider.get();
+		return sharedGlyphProvider().get();
 	}
 	void setGlyphProvider(glyph_freetype_provider* gp)
 	{
-		sGlyphProvider = gp;
+		sharedGlyphProvider() = gp;
 	}
 
 	glyph_freetype_provider::glyph_freetype_provider(const char* pathToApp)

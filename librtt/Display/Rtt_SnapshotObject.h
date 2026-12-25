@@ -79,6 +79,7 @@ class SnapshotObject : public RectObject
 		// MDrawable
 		virtual bool UpdateTransform( const Matrix& parentToDstSpace );
 		virtual void Prepare( const Display& display );
+		virtual bool CanBeQuiescent() const { return ! IsDirty(); }
 		virtual void Draw( Renderer& renderer ) const;
 
 	public:

@@ -56,6 +56,7 @@ class ShapeObject : public DisplayObject
 	public:
 		virtual bool HitTest( Real contentX, Real contentY );
 		virtual void DidUpdateTransform( Matrix& srcToDst );
+		virtual bool CanBeQuiescent() const { return true; }
 		virtual ShaderResource::ProgramMod GetProgramMod() const;
 
 	public:

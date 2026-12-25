@@ -44,6 +44,7 @@ class LineObject : public DisplayObject
 		// MDrawable
 		virtual bool UpdateTransform( const Matrix& parentToDstSpace );
 		virtual void Prepare( const Display& display );
+		virtual bool CanBeQuiescent() const { return true; }
 //		virtual void Translate( Real deltaX, Real deltaY );
 		virtual void Draw( Renderer& renderer ) const;
 		virtual void GetSelfBounds( Rect& rect ) const;

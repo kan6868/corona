@@ -1115,7 +1115,7 @@ LuaDisplayObjectProxyVTable::ValueForKey( lua_State *L, const MLuaProxyable& obj
     {
         const DisplayObject& o = static_cast< const DisplayObject& >( object );
 
-        lua_pushstring( L, o.fWhereDefined );
+        o.fWhereDefined.Push( L );
 
         result = 1;
     }
@@ -1123,7 +1123,7 @@ LuaDisplayObjectProxyVTable::ValueForKey( lua_State *L, const MLuaProxyable& obj
     {
         const DisplayObject& o = static_cast< const DisplayObject& >( object );
 
-        lua_pushstring( L, o.fWhereChanged );
+        o.fWhereChanged.Push( L );
 
         result = 1;
     }
@@ -1337,24 +1337,10 @@ LuaDisplayObjectProxyVTable::SetValueForKey( lua_State *L, MLuaProxyable& object
     }
 
     // We changed a property so record where we are so that "_lastChange" will be available later to say where it happened
-    // (this is a noop on non-debug builds because lua_where returns an empty string)
+    // (this does nothing when the Lua code has been stripped of its line info)
     if (result)
     {
-        luaL_where(L, 1);
-        const char *where = lua_tostring( L, -1 );
-
-        if (where[0] != 0)
-        {
-            if (o.fWhereChanged != NULL)
-            {
-                free((void *) o.fWhereChanged);
-            }
-
-            // If this fails, the pointer will be NULL and that's handled gracefully
-            o.fWhereChanged = strdup(where);
-        }
-
-        lua_pop(L, 1);
+        o.fWhereChanged.Record( L );
     }
 
     return result;

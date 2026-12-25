@@ -138,6 +138,20 @@ class DisplayObject : public MDrawable, public MLuaProxyable
 
         typedef U8 ListenerSet;
 
+        // Source location recorded for the "_defined" / "_lastChange" properties.
+        // Recording must stay cheap, since it happens on every property write, so
+        // the readable "file:line: " string is only built when it is asked for.
+        struct SourceLocation
+        {
+            SourceLocation() : source( NULL ), line( 0 ) {}
+
+            void Record( lua_State *L );
+            void Push( lua_State *L ) const; // pushes nil if nothing was recorded
+
+            const char *source; // interned; never freed
+            int line;
+        };
+
         static ListenerMask MaskForString( const char *name );
 
     public:
@@ -298,6 +312,23 @@ class DisplayObject : public MDrawable, public MLuaProxyable
 
         // Reblits display list to screen
         void InvalidateDisplay();
+
+    public:
+        // A group is "quiescent" once everything below it has been transformed,
+        // culled, and prepared, and nothing has changed since. UpdateTransform()
+        // and Prepare() can then leave out the entire subtree.
+        //
+        // Classes that do work in those methods even when no dirty flag is set
+        // (e.g. emitters, native objects, plugin-made objects) must return false,
+        // which is the default. Their ancestors are then always traversed.
+        virtual bool CanBeQuiescent() const { return false; }
+
+        // Called whenever something that affects UpdateTransform() or Prepare()
+        // changes. Makes the receiver's ancestors visit it again.
+        void ClearQuiescent();
+
+    protected:
+        bool IsQuiescent() const { return 0 != fIsQuiescent; }
 
     protected:
         static void CalculateMaskMatrix( Matrix& dstToMask, const Matrix& srcToDst, const BitmapMask& mask );
@@ -470,8 +501,8 @@ class DisplayObject : public MDrawable, public MLuaProxyable
         mutable DisplayObjectExtensions *fExtensions;
         const void *fFocusId;
         const char *fObjectDesc;
-        const char *fWhereDefined;
-        const char *fWhereChanged;
+        SourceLocation fWhereDefined;
+        SourceLocation fWhereChanged;
 
     private:
         BitmapMask *fMask;
@@ -485,7 +516,8 @@ class DisplayObject : public MDrawable, public MLuaProxyable
         U8 fAlpha;
         U8 fAlphaCumulative;
         ListenerSet fListenerSet;
-        U8 fUnused; // Alignment
+        U8 fIsQuiescent; // Groups only, cf. CanBeQuiescent()
+        mutable S32 fIndexHint; // Last known index in parent, cf. GroupObject::Find()
 
         friend class DisplayObjectDrawGuard;
         friend class GroupObject; // Access to CullOffscreen

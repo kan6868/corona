@@ -34,7 +34,7 @@ namespace Rtt
 			}
 			~IndexArray()
 			{
-				Rtt_DELETE( fElements );
+				Rtt_FREE( fElements ); // allocated by Rtt_MALLOC
 			}
 
 			unsigned int Length() const

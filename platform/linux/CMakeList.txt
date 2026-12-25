@@ -57,6 +57,16 @@ endif()
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILER_FLAGS} -no-pie -std=c++17")
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   ${COMMON_COMPILER_FLAGS} -no-pie")
 
+# Link-time optimization: slower to link, but lets the many small functions in the
+# renderer be inlined across files. Enable with -DSOLAR2D_LTO=ON.
+option(SOLAR2D_LTO "Build with link-time optimization" OFF)
+if (SOLAR2D_LTO)
+	cmake_policy(SET CMP0069 NEW)
+	include(CheckIPOSupported)
+	check_ipo_supported()
+	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+endif()
+
 include_directories (
 	/usr/include/AL
 	/usr/include/freetype2

@@ -52,6 +52,7 @@ class GroupObject : public DisplayObject
 	public:
 		virtual bool HitTest( Real contentX, Real contentY );
 		virtual bool CanCull() const;
+		virtual bool CanBeQuiescent() const { return true; }
 
 	public:
 		virtual const LuaProxyVTable& ProxyVTable() const;
@@ -85,7 +86,28 @@ class GroupObject : public DisplayObject
 		Rtt_Allocator* Allocator() const { return fChildren.Allocator(); }
 
 	private:
+		// What the transforms and culling of the children were based on, besides
+		// the state of the objects themselves
+		struct ChildContext
+		{
+			ChildContext();
+			void Update( StageObject *stage, U8 alpha, Rect& rScreenBounds );
+			bool operator==( const ChildContext& rhs ) const;
+
+			const StageObject *stage;
+			Rect screenBounds;
+			Real sx, sy, xOffset, yOffset;
+			U8 alpha;
+		};
+
+		static bool IsChildQuiescent( const DisplayObject& child );
+#ifdef Rtt_CHECK_QUIESCENT
+		void CheckQuiescent( const Rect& screenBounds ) const;
+#endif
+
+	private:
 		StageObject* fStage;
+		ChildContext fChildContext;
 
 	protected:
 		// Children are drawn in order, i.e. first child is drawn below the second

@@ -85,6 +85,7 @@ GroupObject::ReleaseChildrenLuaReferences( lua_State *L )
 GroupObject::GroupObject( Rtt_Allocator* pAllocator, StageObject* canvas )
 :    Super(),
     fStage( canvas ),
+    fChildContext(),
     fChildren( pAllocator )
 {
     SetObjectDesc("GroupObject"); // for introspection
@@ -101,6 +102,126 @@ GroupObject::AsGroupObject() const
 {
     return this;
 }
+
+GroupObject::ChildContext::ChildContext()
+:    stage( NULL ),
+    screenBounds(),
+    sx( Rtt_REAL_0 ),
+    sy( Rtt_REAL_0 ),
+    xOffset( Rtt_REAL_0 ),
+    yOffset( Rtt_REAL_0 ),
+    alpha( 0 )
+{
+}
+
+void
+GroupObject::ChildContext::Update( StageObject *newStage, U8 newAlpha, Rect& rScreenBounds )
+{
+    stage = newStage;
+    alpha = newAlpha;
+
+    if ( newStage )
+    {
+        const Display& display = newStage->GetDisplay();
+        const Rect *snapshotBounds = newStage->GetSnapshotBounds();
+        rScreenBounds = ( snapshotBounds
+            ? (* snapshotBounds)
+            : display.GetScreenContentBounds() );
+
+        // Text depends on these
+        sx = display.GetSx();
+        sy = display.GetSy();
+        xOffset = display.GetXOriginOffset();
+        yOffset = display.GetYOriginOffset();
+    }
+
+    screenBounds = rScreenBounds;
+}
+
+bool
+GroupObject::ChildContext::operator==( const ChildContext& rhs ) const
+{
+    return stage == rhs.stage
+        && alpha == rhs.alpha
+        && screenBounds.xMin == rhs.screenBounds.xMin
+        && screenBounds.yMin == rhs.screenBounds.yMin
+        && screenBounds.xMax == rhs.screenBounds.xMax
+        && screenBounds.yMax == rhs.screenBounds.yMax
+        && sx == rhs.sx
+        && sy == rhs.sy
+        && xOffset == rhs.xOffset
+        && yOffset == rhs.yOffset;
+}
+
+// Whether there would be nothing to do if the child were visited again right now
+bool
+GroupObject::IsChildQuiescent( const DisplayObject& child )
+{
+    if ( ! child.CanBeQuiescent() )
+    {
+        return false;
+    }
+
+    // Neither UpdateTransform() nor Prepare() do anything for a hidden object.
+    // Becoming visible clears the flag, cf. DisplayObject::SetProperty().
+    if ( ! child.ShouldHitTest() )
+    {
+        return true;
+    }
+
+    if ( ! child.IsValid( kTransformFlag ) )
+    {
+        return false;
+    }
+
+    if ( child.AsGroupObject() )
+    {
+        return child.fIsQuiescent;
+    }
+
+    return child.IsOffScreen() || ! child.IsDirty();
+}
+
+#ifdef Rtt_CHECK_QUIESCENT
+// Debugging aid: verifies that the subtree which is about to be skipped has
+// indeed nothing left to do.
+void
+GroupObject::CheckQuiescent( const Rect& screenBounds ) const
+{
+    for ( S32 i = 0, iMax = fChildren.Length(); i < iMax; i++ )
+    {
+        const DisplayObject& child = * fChildren[i];
+        const char *problem = NULL;
+
+        if ( ! IsChildQuiescent( child ) ) { problem = "not quiescent"; }
+        else if ( child.ShouldHitTest() )
+        {
+            U8 alpha = child.Alpha();
+            if ( AlphaCumulative() < 0xFF ) { alpha = (((U16)alpha) * AlphaCumulative()) >> 8; }
+
+            Matrix m( GetSrcToDstMatrix() );
+            m.Concat( child.GetMatrix() );
+            const_cast< DisplayObject& >( child ).DidUpdateTransform( m );
+
+            if ( alpha != child.AlphaCumulative() ) { problem = "alpha"; }
+            // An 'anchorChildren' group's own matrix follows from the bounds of its children,
+            // but changes to those have never marked the group's transform as out of date. The
+            // same goes for when that property is unset, so groups can still be reported then.
+            else if ( ! IsRenderedOffScreen() && ! child.IsAnchorChildren()
+                      && ( m.Tx() != child.GetSrcToDstMatrix().Tx()
+                           || m.Ty() != child.GetSrcToDstMatrix().Ty() ) ) { problem = "transform"; }
+            else if ( ! child.SkipsCull() && child.CanCull() && child.IsNotHidden() && screenBounds.NotEmpty()
+                      && child.IsOffScreen() == screenBounds.Intersects( child.StageBounds() ) ) { problem = "culling"; }
+            else if ( child.AsGroupObject() ) { child.AsGroupObject()->CheckQuiescent( screenBounds ); }
+        }
+
+        if ( problem )
+        {
+            Rtt_LogException( "QUIESCENT FAILURE: %s (%s, child %d)\n", problem, child.GetObjectDesc(), (int)i );
+        }
+    }
+}
+#endif
 
 bool
 GroupObject::UpdateTransform( const Matrix& parentToDstSpace )
@@ -119,15 +240,27 @@ GroupObject::UpdateTransform( const Matrix& parentToDstSpace )
         SetStage( stage );
 
         // Get cull bounds
-        if ( stage )
+        ChildContext context;
         {
 			SUMMED_TIMING( gcb, "Group: Get Cull Bounds" );
 
-            const Rect *snapshotBounds = stage->GetSnapshotBounds();
-            screenBounds = ( snapshotBounds
-                ? (* snapshotBounds)
-                : stage->GetDisplay().GetScreenContentBounds() );
+            context.Update( stage, AlphaCumulative(), screenBounds );
         }
+
+        if ( IsQuiescent() )
+        {
+            if ( ! shouldUpdate && context == fChildContext )
+            {
+#ifdef Rtt_CHECK_QUIESCENT
+                CheckQuiescent( screenBounds );
+#endif
+                return false;
+            }
+
+            ClearQuiescent();
+        }
+
+        fChildContext = context;
 
         const Matrix& xform = GetSrcToDstMatrix();
 
@@ -180,6 +313,22 @@ GroupObject::Prepare( const Display& display )
     {
 		SUMMED_TIMING( gp, "Group: post-Super::Prepare" );
 
+        // UpdateTransform() has already checked that this still holds
+        if ( IsQuiescent() )
+        {
+            SetValid();
+            return;
+        }
+
+        // Assume so until proven otherwise. If anything gets invalidated from here
+        // on, e.g. as a side effect of preparing a child, this is cleared again.
+        // Define Rtt_DISABLE_QUIESCENT to always traverse everything, e.g. to rule this
+        // out when tracking down a rendering issue.
+#ifndef Rtt_DISABLE_QUIESCENT
+        fIsQuiescent = 1;
+#endif
+        bool isQuiescent = true;
+
         // A child's build can be invalidated, so always traverse children
 
         // Propagate certain flags to children
@@ -205,9 +354,16 @@ GroupObject::Prepare( const Display& display )
 
                 child->Prepare( display );
             }
+
+            isQuiescent = isQuiescent && IsChildQuiescent( * child );
         }
 
         SetValid();
+
+        if ( ! isQuiescent )
+        {
+            ClearQuiescent();
+        }
     }
 }
 
@@ -366,6 +522,7 @@ GroupObject::Insert( S32 index, DisplayObject* newChild, bool resetTransform )
 
             newChild->SetParent( this );
             fChildren.Insert( index, newChild );
+            newChild->fIndexHint = index;
 
             // ++TransactionId();
             DidInsert( true );
@@ -427,14 +584,31 @@ GroupObject::Find( const DisplayObject& child ) const
 {
 	SUMMED_TIMING( fc, "Group: Find child" );
 
-    S32 i = 0, iMax = fChildren.Length();
-    for ( ;
-          i < iMax && ( & child != fChildren[i] );
-          i++ )
+    // Most lookups are for the first or last child, or for one that is still close
+    // to where it was found or inserted before. So, look there first, then search
+    // outward from the latter. This visits every child at most once more than a
+    // linear search would.
+    const S32 length = fChildren.Length();
+    S32 result = -1;
+
+    if ( length > 0 )
     {
+        if ( & child == fChildren[length - 1] ) { result = length - 1; }
+        else if ( & child == fChildren[0] ) { result = 0; }
+        else
+        {
+            const S32 hint = Min( Max( child.fIndexHint, (S32)0 ), length - 1 );
+            for ( S32 lo = hint, hi = hint + 1; result < 0 && ( lo >= 0 || hi < length ); --lo, ++hi )
+            {
+                if ( lo >= 0 && & child == fChildren[lo] ) { result = lo; }
+                else if ( hi < length && & child == fChildren[hi] ) { result = hi; }
+            }
+        }
+
+        if ( result >= 0 ) { child.fIndexHint = result; }
     }
 
-    return ( i < iMax ? i : -1 );
+    return result;
 }
 
 // ----------------------------------------------------------------------------

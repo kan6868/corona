@@ -38,6 +38,10 @@
 
 #include "Rtt_Profiling.h"
 
+#include <set>
+#include <string>
+#include <string.h>
+
 // ----------------------------------------------------------------------------
 
 namespace Rtt
@@ -246,8 +250,10 @@ DisplayObject::DisplayObject()
     fAlpha( 0xFF ),
     fAlphaCumulative( fAlpha ),
     fObjectDesc("DisplayObject"),
-    fWhereDefined(NULL),
-    fWhereChanged(NULL)
+    fWhereDefined(),
+    fWhereChanged(),
+    fIsQuiescent( 0 ),
+    fIndexHint( 0 )
 {
 }
 
@@ -283,8 +289,55 @@ DisplayObject::~DisplayObject()
         ReleaseProxy();
     }
 
-    free((void *)fWhereDefined);
-    free((void *)fWhereChanged);
+}
+
+// ----------------------------------------------------------------------------
+
+// Returns a permanent copy of the given name. There are only as many of these as
+// there are Lua source files, so they are kept for the life of the process.
+static const char*
+InternSourceName( const char *name )
+{
+    static std::set< std::string > sNames;
+    static const char *sLast = NULL; // consecutive changes tend to come from the same file
+
+    if ( ! sLast || 0 != strcmp( sLast, name ) )
+    {
+        sLast = sNames.insert( name ).first->c_str();
+    }
+
+    return sLast;
+}
+
+void
+DisplayObject::SourceLocation::Record( lua_State *L )
+{
+    lua_Debug ar;
+
+    // Same rules as luaL_where( L, 1 ): there is only a location when the caller
+    // is a Lua function that still has its line info. This is not so for stripped
+    // (release) code, and in that case the previous location is left as is.
+    if ( lua_getstack( L, 1, & ar )
+         && lua_getinfo( L, "l", & ar )
+         && ar.currentline > 0
+         && lua_getinfo( L, "S", & ar ) )
+    {
+        source = InternSourceName( ar.short_src );
+        line = ar.currentline;
+    }
+}
+
+void
+DisplayObject::SourceLocation::Push( lua_State *L ) const
+{
+    if ( source )
+    {
+        lua_pushfstring( L, "%s:%d: ", source, line );
+    }
+    else
+    {
+        lua_pushnil( L );
+    }
 }
 
 void
@@ -651,22 +704,8 @@ DisplayObject::InitProxy( lua_State *L )
     }
 
     // This is called for all display objects so take the opportunity to record where definition occurred
-    // (this is a noop on non-debug builds because lua_where returns an empty string)
-    luaL_where(L, 1);
-    const char *where = lua_tostring( L, -1 );
-
-    if (where[0] != 0)
-    {
-        if (fWhereDefined != NULL)
-        {
-            free((void *) fWhereDefined);
-        }
-
-        // If this fails, the pointer will be NULL and that's handled gracefully
-        fWhereDefined = strdup(where);
-    }
-
-    lua_pop(L, 1);
+    // (this does nothing when the Lua code has been stripped of its line info)
+    fWhereDefined.Record( L );
 }
 
 LuaProxy*
@@ -1147,6 +1186,7 @@ DisplayObject::Invalidate( DirtyFlags flags )
     }
 
     fDirtyFlags |= flags;
+    ClearQuiescent();
 
     if ( flags & ( kGeometryFlag | kTransformFlag | kStageBoundsFlag ) )
     {
@@ -1182,6 +1222,22 @@ DisplayObject::SetDirty( RenderFlag mask )
     if ( kMaskFlag != mask || NULL != fMask )
     {
         fDirtyFlags |= mask;
+        ClearQuiescent();
+    }
+}
+
+void
+DisplayObject::ClearQuiescent()
+{
+    fIsQuiescent = 0;
+
+    // A visible group that is not quiescent never has quiescent ancestors,
+    // so the walk can stop at the first one that is already cleared.
+    for ( DisplayObject *ancestor = GetParent();
+          ancestor && ancestor->fIsQuiescent;
+          ancestor = ancestor->GetParent() )
+    {
+        ancestor->fIsQuiescent = 0;
     }
 }
 
@@ -1830,6 +1886,13 @@ DisplayObject::SetProperty( U32 mask, bool value )
 {
     const Properties p = fProperties;
     fProperties = ( value ? p | mask : p & ~mask );
+
+    // These decide whether an object gets visited or culled at all
+    const U32 kTraversalMask = kIsVisible | kIsHitTestable | kSkipsCull | kIsRenderedOffscreen;
+    if ( ( p ^ fProperties ) & kTraversalMask )
+    {
+        ClearQuiescent();
+    }
 }
 
 #ifdef Rtt_PHYSICS

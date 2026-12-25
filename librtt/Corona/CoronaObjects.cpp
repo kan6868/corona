@@ -727,6 +727,9 @@ struct CoronaObjectsInterface : public Base {
         return result;
     }
 
+    // Plugins expect their hooks to be called every frame
+    virtual bool CanBeQuiescent() const { return false; }
+
     virtual void DidMoveOffscreen()
     {
         OBJECT_HANDLE_SCOPE();
