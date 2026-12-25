@@ -175,7 +175,7 @@ class ProfilingEntryRAII {
 	public:
 		void Add( const Profiling::Payload& payload ) const;
 
-		Profiling* GetProfiling() const { return fProfiling; }
+		Profiling* GetProfiling() const { return fProfiling; } // NULL if already being profiled further out
 
 	private:
 		ProfilingState& fState;

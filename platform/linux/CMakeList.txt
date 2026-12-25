@@ -71,6 +71,37 @@ if (SOLAR2D_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
 	endif()
 endif()
 
+# Vulkan backend. An app still has to ask for it with application.backend = "wantVulkan"
+# (or "requireVulkan") in config.lua; otherwise it renders with OpenGL as always.
+option(SOLAR2D_VULKAN "Include the Vulkan backend (needs libvulkan-dev and libshaderc-dev)" OFF)
+if (SOLAR2D_VULKAN)
+	find_path(VULKAN_HEADERS vulkan/vulkan.h)
+	find_path(SHADERC_HEADERS shaderc/shaderc.h)
+	# Set SHADERC_LIB to the libshaderc_combined.a of the Vulkan SDK to not depend on an installed libshaderc.
+	# (The one from Debian and Ubuntu lacks its glslang and SPIRV-Tools parts.)
+	find_library(SHADERC_LIB NAMES shaderc_shared shaderc)
+	if (NOT VULKAN_HEADERS OR NOT SHADERC_HEADERS OR NOT SHADERC_LIB)
+		message(FATAL_ERROR "*** no Vulkan tools, use 'sudo apt install libvulkan-dev libshaderc-dev' to install them")
+	endif()
+	message(STATUS "Vulkan; ${VULKAN_HEADERS}; ${SHADERC_LIB}")
+	set(VULKAN_LIBS ${SHADERC_LIB})
+	set(VULKAN_SOURCES
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanCommandBuffer.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanContext.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanFrameBufferObject.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanGeometry.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanProgram.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanRenderer.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanTexture.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_ShaderCode.cpp
+		${CORONA_ROOT}/external/vulkan/utils/volk.c
+		${CMAKE_CURRENT_BINARY_DIR}/generated_src/shell_default_vulkan.cpp
+	)
+	set(VULKAN_LUA_SOURCES "${CORONA_ROOT}/librtt/Display/Shader/shell_default_vulkan.lua")
+	include_directories(${CORONA_ROOT}/external/vulkan/utils)
+	add_definitions(-DRtt_VULKAN)
+endif()
+
 include_directories (
 	/usr/include/AL
 	/usr/include/freetype2
@@ -239,6 +270,7 @@ SET( LUA_SOURCES
 	"${CORONA_ROOT}/librtt/Display/Shader/kernel_generator_stripes_gl.lua"
 	"${CORONA_ROOT}/librtt/Display/Shader/kernel_generator_sunbeams_gl.lua"
 	"${CORONA_ROOT}/librtt/Display/Shader/shell_default_gl.lua"
+	${VULKAN_LUA_SOURCES}
 	"${CORONA_ROOT}/external/lpeg/re.lua"
 	"${CORONA_ROOT}/platform/resources/linuxPackageApp.lua"
 	"${CORONA_ROOT}/platform/resources/webPackageApp.lua"
@@ -345,6 +377,7 @@ SET( IMGUI_SOURCES
 )
 
 SET( SOLAR2D_SOURCES
+		${VULKAN_SOURCES}
 		${Lua2CppOutputDir}/init.cpp
 		${Lua2CppOutputDir}/runtime.cpp
 		${Lua2CppOutputDir}/easing.cpp
@@ -1046,14 +1079,14 @@ target_compile_definitions( Solar2DBuilder PUBLIC
 	Rtt_LINUX_ENV ALMIXER_COMPILE_WITHOUT_SDL SOUND_SUPPORTS_WAV SOUND_SUPPORTS_MPG123 SOUND_SUPPORTS_OGG
 	OPT_GENERIC HAVE_STRERROR NO_REAL ENABLE_ALMIXER_THREADS LINUX_LIB) 
 
-target_link_libraries(Solar2D	dl GL z pthread openal freetype png jpeg crypto curl SDL2 ${LIBCEF})
-target_link_libraries(Solar2DSimulator	dl GL z pthread openal freetype png jpeg crypto curl SDL2 ${LIBCEF})
+target_link_libraries(Solar2D	${VULKAN_LIBS} dl GL z pthread openal freetype png jpeg crypto curl SDL2 ${LIBCEF})
+target_link_libraries(Solar2DSimulator	${VULKAN_LIBS} dl GL z pthread openal freetype png jpeg crypto curl SDL2 ${LIBCEF})
 
 # Enabling functions loaded from dlopen call a function from the Solar2DSimulator
 target_link_options(Solar2D BEFORE PUBLIC -rdynamic)
 target_link_options(Solar2DSimulator BEFORE PUBLIC -rdynamic)
 
-target_link_libraries(Solar2DBuilder dl GL z pthread openal freetype png jpeg crypto curl SDL2)
+target_link_libraries(Solar2DBuilder ${VULKAN_LIBS} dl GL z pthread openal freetype png jpeg crypto curl SDL2)
 
 # build template
 add_custom_target(create_template ALL 

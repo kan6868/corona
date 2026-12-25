@@ -62,37 +62,32 @@ struct BufferData {
 struct BufferDescriptor : public Descriptor {
 	BufferDescriptor( VulkanContext * context, VkDescriptorPool pool, VkDescriptorSetLayout setLayout, VkDescriptorType type, size_t count, size_t size );
 
-	void AllowMark() { fMarkWritten = true; }
-	void ResetMark() { fWritten = 0U; }
-	void TryToMark()
-	{
-		if (fMarkWritten)
-		{
-			fWritten |= fDirty;
-		}
-	}
-
 	virtual void Reset( VkDevice device );
 	virtual void Wipe( VkDevice device, const VkAllocationCallbacks * allocator );
 
 	void SetWorkspace( void * workspace );
-	void TryToAddMemory( std::vector< VkMappedMemoryRange > & ranges, VkDescriptorSet sets[], size_t & count );
-	void TryToAddDynamicOffset( uint32_t offsets[], size_t & count );
+	bool AddMemory( VkMappedMemoryRange & range, VkDescriptorSet & set, uint32_t & dynamicOffset );
+	bool HasContents() const { return fHasContents; }
+
+	private:
+	bool AddBuffer();
+
+	public:
 
 	std::vector< BufferData > fBuffers;
-	VkDescriptorSet fLastSet;
+	VulkanContext * fContext;
+	VkDescriptorPool fPool; // not owned
+	VkBufferUsageFlags fUsageFlags;
 	VkDescriptorType fType;
 	VkDeviceSize fDynamicAlignment;
 	U8 * fWorkspace;
 	U32 fIndex;
 	U32 fOffset;
-	U32 fLastOffset;
 	size_t fAtomSize;
 	size_t fBufferSize;
 	size_t fRawSize;
 	size_t fNonCoherentRawSize;
-	U32 fWritten;
-	bool fMarkWritten;
+	bool fHasContents;
 };
 
 struct TexturesDescriptor : public Descriptor {
@@ -101,7 +96,11 @@ struct TexturesDescriptor : public Descriptor {
 	virtual void Reset( VkDevice device );
 	virtual void Wipe( VkDevice device, const VkAllocationCallbacks * allocator );
 
-	VkDescriptorPool fPool;
+	VkDescriptorSet AllocateSet( VulkanContext * context );
+	bool AddTexturesPool( VulkanContext * context );
+
+	std::vector< VkDescriptorPool > fPools;
+	U32 fIndex;
 };
 
 struct FrameResources {
@@ -117,7 +116,6 @@ struct FrameResources {
 	TexturesDescriptor * fTextures;
 	VkCommandPool fCommands;
 	VkSemaphore fImageAvailable;
-	VkSemaphore fRenderFinished;
 	VkFence fFence;
 };
 
@@ -127,7 +125,9 @@ class VulkanRenderer : public Renderer
 		typedef Renderer Super;
 		typedef VulkanRenderer Self;
 
-		enum { kFramesInFlight = 3 }; // see https://software.intel.com/content/www/us/en/develop/articles/practical-approach-to-vulkan-part-1.html
+		// n.b. the base renderer alternates between two sets of geometry, and vertices are written straight
+		// into mapped memory, so the frame before last must be finished before we start on another.
+		enum { kFramesInFlight = 2 };
 
 	public:
 		VulkanRenderer( Rtt_Allocator* allocator, VulkanContext * context, void (*invalidate)(void *), void * display );
@@ -143,6 +143,7 @@ class VulkanRenderer : public Renderer
 
 		void BuildUpSwapchain( VkSwapchainKHR swapchain );
 		void TearDownSwapchain();
+		void DropUnusedPipelines();
 
 	public:
 		VulkanContext * GetContext() const { return fContext; }
@@ -150,6 +151,8 @@ class VulkanRenderer : public Renderer
 		VkDescriptorSetLayout GetUserDataLayout() const { return fUserDataLayout; }
 		VkDescriptorSetLayout GetTextureLayout() const { return fTextureLayout; }
 		VkPipelineLayout GetPipelineLayout() const { return fPipelineLayout; }
+		U32 GetPushConstantsSize() const { return fPushConstantsSize; }
+		VkSemaphore GetRenderFinishedSemaphore( U32 imageIndex ) const { return fRenderFinished[imageIndex]; }
 		bool GetSwapchainInvalid() const { return fSwapchainInvalid; }
 
 		const std::vector< VkImage > & GetSwapchainImages() const { return fSwapchainImages; }
@@ -204,6 +207,8 @@ class VulkanRenderer : public Renderer
 
 			std::vector< U64 > fContents;
 
+			U32 GetShadersID() const;
+
 			bool operator < ( const PipelineKey & other ) const;
 			bool operator == ( const PipelineKey & other ) const;
 		};
@@ -213,6 +218,8 @@ class VulkanRenderer : public Renderer
 		FrameBufferObject * fPrimaryFBO;
 		VulkanFrameBufferObject * fCaptureFBO; // not owned by renderer
 		std::vector< VkImage > fSwapchainImages;
+		std::vector< VkSemaphore > fRenderFinished; // one per swapchain image
+		U32 fPushConstantsSize;
 		std::map< PipelineKey, VkPipeline > fBuiltPipelines;
 		FrameResources fFrameResources[kFramesInFlight];
 		VkPipeline fFirstPipeline;

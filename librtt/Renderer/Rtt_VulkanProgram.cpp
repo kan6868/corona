@@ -30,19 +30,9 @@
 #include <stdarg.h>
 #include <stdlib.h>
 
-#ifdef free
-#undef free
-#endif
-
-#ifdef max
-#undef max
-#endif
-
-#ifdef min
-#undef min
-#endif
-
-#include <spirv_cross/spirv_glsl.hpp>
+#include <string.h>
+#include <map>
+#include <set>
 
 // To reduce memory consumption and startup cost, defer the
 // creation of Vulkan shaders and programs until they're needed.
@@ -58,9 +48,10 @@ namespace /*anonymous*/
 	using namespace Rtt;
 
 	const char* kWireframeSource =
+		"layout(location = 0) out vec4 fragColor;\n" \
 		"void main()" \
 		"{" \
-			"gl_FragColor = vec4(1.0);" \
+			"fragColor = vec4(1.0);" \
 		"}";
 }
 
@@ -72,57 +63,11 @@ namespace Rtt
 // ----------------------------------------------------------------------------
 
 struct VulkanCompilerMaps {
-	struct BufferValue {
-		BufferValue( size_t offset, size_t range, bool isUniform )
-		:	fLocation( offset, range, isUniform ),
-			fStages( 0U )
-		{
-		}
-
-		VulkanProgram::Location fLocation;
-		U32 fStages;
-	};
-
-	struct SamplerValue {
-		SamplerValue( const spirv_cross::SPIRType::ImageType & details, std::vector< U32 > & counts )
-		:	fDetails( details ),
-			fStages( 0U )
-		{
-			fCounts.swap( counts );
-		}
-
-		spirv_cross::SPIRType::ImageType fDetails;
-		std::vector< U32 > fCounts;
-		U32 fStages;
-	};
-
-	std::map< std::string, BufferValue > buffer_values;
-	std::map< std::string, SamplerValue > samplers;
+	std::map< std::string, VulkanProgram::Location > buffer_values;
 	std::map< std::string, int > varyings;
 
-	U32 CheckForSampler( const std::string & key /* TODO: info... */ );
 	VulkanProgram::Location CheckForUniform( const std::string & key );
 };
-
-U32
-VulkanCompilerMaps::CheckForSampler( const std::string & key /* TODO: info... */ )
-{
-	auto iter = samplers.find( key );
-
-	if (iter != samplers.end())
-	{
-		auto imageType = iter->second;
-
-		return 0U;	// TODO: maybe just want binding decorator, from above?
-					// imageType would be handy for later expansion...
-					// TODO 2: might need array index, etc. now
-	}
-
-	else
-	{
-		return ~0U;
-	}
-}
 
 VulkanProgram::Location
 VulkanCompilerMaps::CheckForUniform( const std::string & key )
@@ -131,7 +76,7 @@ VulkanCompilerMaps::CheckForUniform( const std::string & key )
 
 	if (iter != buffer_values.end())
 	{
-		return iter->second.fLocation;
+		return iter->second;
 	}
 
 	else
@@ -157,7 +102,7 @@ bool
 VulkanProgram::UsesTime ( Program::Version version, bool includeDelta ) const
 {
 	Rtt_ASSERT( version < Program::kNumVersions );
-	Rtt_ASSERT( ( 0 != fData[version].fProgram ) || ( !fData[version].HasTotalTime() && !fData[version].HasDeltaTime() ) );
+	Rtt_ASSERT( fData[version].IsValid() || ( !fData[version].HasTotalTime() && !fData[version].HasDeltaTime() ) );
 
 	return fData[version].HasTotalTime() || ( includeDelta && fData[version].HasDeltaTime() );
 }
@@ -195,6 +140,11 @@ VulkanProgram::Destroy()
 	for( U32 i = 0; i < Program::kNumVersions; ++i )
 	{
 		VersionData& data = fData[i];
+
+		if (data.IsValid())
+		{
+			fContext->ReleaseShadersID( data.fShadersID );
+		}
 
 	#ifndef Rtt_USE_PRECOMPILED_SHADERS
 		vkDestroyShaderModule( ci.device, data.fVertexShader, ci.allocator );
@@ -274,20 +224,20 @@ VulkanProgram::CompileState::Report( const char * prefix )
 {
 	if (HasError())
 	{
-		Rtt_TRACE_SIM(( "ERROR: Failed to compile %s:\n\n%s", prefix, fError.c_str() ));
+		Rtt_LogException( "ERROR: Failed to compile %s:\n\n%s\n", prefix, fError.c_str() ); // cf. GLProgram
 	}
 }
 
 void
 VulkanProgram::CompileState::SetError( const char * fmt, ... )
 {
-	char buf[4096];
+	char buf[8192];
 
 	va_list argp;
 
 	va_start( argp, fmt );
 
-	vsprintf( buf, fmt, argp );
+	vsnprintf( buf, sizeof( buf ), fmt, argp );
 
 	va_end( argp );
 
@@ -300,8 +250,6 @@ VulkanProgram::CompileState::HasError() const
 	return !fError.empty();
 }
 
-U32 VulkanProgram::sID;
-
 void
 VulkanProgram::Create( Program::Version version, VersionData& data )
 {
@@ -309,7 +257,7 @@ VulkanProgram::Create( Program::Version version, VersionData& data )
 
 	if (data.IsValid())
 	{
-		data.fShadersID = sID++;
+		data.fShadersID = fContext->AcquireShadersID();
 	}
 
 	else
@@ -840,13 +788,10 @@ VulkanProgram::ReplaceVertexSamplers( ShaderCode & code, CompileState & state )
 
 						sprintf( buf, "#define %s u_FillSampler%i", name, index++ );
 
-						if (!line.replacement.empty())
-						{
-							// TODO: find tabs etc?
-							line.replacement += '\n';
-						}
-
+						// n.b. there might be more code on the line
+						line.replacement += '\n';
 						line.replacement += buf;
+						line.replacement += '\n';
 					}
 
 					line.pos = pos;
@@ -943,7 +888,7 @@ VulkanProgram::ReplaceVaryings( bool isVertexSource, ShaderCode & code, VulkanCo
 
 				else
 				{
-					auto & varying = maps.varyings.find( name );
+					auto varying = maps.varyings.find( name );
 
 					if (maps.varyings.end() == varying)
 					{
@@ -979,60 +924,158 @@ VulkanProgram::ReplaceVaryings( bool isVertexSource, ShaderCode & code, VulkanCo
 	}
 }
 
-static void
-GetUniformBufferMembersAndAssignStages( spirv_cross::CompilerGLSL & comp, const spirv_cross::Resource & buffer, VulkanCompilerMaps & maps, shaderc_shader_kind kind )
+// Finds the members of uniform buffers and push constants that a shader makes use of, and where they are.
+// n.b. this is all we need to know about a shader, so save ourselves a library for it. For details see
+// https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html
+class BufferReflection {
+	public:
+		BufferReflection( const std::vector< uint32_t > & spirv );
+
+		bool HasPushConstants() const { return fHasPushConstants; }
+		void AddMembers( VulkanCompilerMaps & maps ) const;
+
+	private:
+		enum {
+			kOpMemberName = 6, kOpTypePointer = 32, kOpConstant = 43, kOpVariable = 59, kOpLoad = 61, kOpAccessChain = 65, kOpInBoundsAccessChain = 66, kOpMemberDecorate = 72,
+			kDecorationOffset = 35, kStorageClassUniform = 2, kStorageClassPushConstant = 9, kHeaderWords = 5
+		};
+
+		typedef std::pair< uint32_t, uint32_t > Member; // struct type ID, index
+
+		struct Buffer {
+			uint32_t fStruct;
+			bool fIsUniform;
+		};
+
+		void Use( uint32_t variable, uint32_t member );
+
+		std::map< Member, std::string > fNames;
+		std::map< Member, uint32_t > fOffsets;
+		std::map< uint32_t, uint32_t > fPointees, fConstants;
+		std::map< uint32_t, Buffer > fBuffers;
+		std::map< Member, bool > fUsed; // value: uniform buffer?
+		bool fHasPushConstants;
+};
+
+BufferReflection::BufferReflection( const std::vector< uint32_t > & spirv )
+:	fHasPushConstants( false )
 {
-	auto ranges = comp.get_active_buffer_ranges( buffer.id );
-
-	for (auto & br : ranges)
+	// n.b. types, names, etc. always come ahead of the functions which refer to them
+	for (size_t pos = kHeaderWords; pos < spirv.size(); )
 	{
-		std::string name = comp.get_member_name( buffer.base_type_id, br.index );
-		auto iter = maps.buffer_values.insert( std::make_pair( name, VulkanCompilerMaps::BufferValue( br.offset, br.range, true ) ) );
+		const uint32_t * words = spirv.data() + pos;
+		uint32_t opcode = words[0] & 0xFFFFU, count = words[0] >> 16U;
 
-		iter.first->second.fStages |= 1U << kind;
-		// TODO: ensure no clashes when found in both
-	}
-}
+		if (0U == count || count > spirv.size() - pos)
+		{
+			break; // malformed
+		}
 
-static void
-GetPushConstantMembersAndAssignStages( spirv_cross::CompilerGLSL & comp, const spirv_cross::Resource & buffer, VulkanCompilerMaps & maps, shaderc_shader_kind kind, U32 & stages )
-{
-	auto ranges = comp.get_active_buffer_ranges( buffer.id );
+		switch (opcode)
+		{
+		case kOpMemberName: // type, member, name
+			if (count > 3U)
+			{
+				const char * name = reinterpret_cast< const char * >( words + 3 );
 
-	for (auto & br : ranges)
-	{
-		std::string name = comp.get_member_name( buffer.base_type_id, br.index );
+				fNames[Member( words[1], words[2] )].assign( name, strnlen( name, (count - 3U) * sizeof( uint32_t ) ) );
+			}
 
-		maps.buffer_values.insert( std::make_pair( name, VulkanCompilerMaps::BufferValue( br.offset, br.range, false ) ) );
-	}
-
-	switch (kind)
-	{
-		case shaderc_vertex_shader:
-			stages |= VK_SHADER_STAGE_VERTEX_BIT;
 			break;
-		case shaderc_fragment_shader:
-			stages |= VK_SHADER_STAGE_FRAGMENT_BIT;
+		case kOpMemberDecorate: // type, member, decoration, literals...
+			if (count > 4U && kDecorationOffset == words[3])
+			{
+				fOffsets[Member( words[1], words[2] )] = words[4];
+			}
+
+			break;
+		case kOpTypePointer: // result, storage class, type
+			if (count > 3U)
+			{
+				fPointees[words[1]] = words[3];
+			}
+
+			break;
+		case kOpConstant: // type, result, value
+			if (count > 3U)
+			{
+				fConstants[words[2]] = words[3];
+			}
+
+			break;
+		case kOpVariable: // type, result, storage class
+			if (count > 3U && (kStorageClassUniform == words[3] || kStorageClassPushConstant == words[3]))
+			{
+				Buffer buffer = { fPointees[words[1]], kStorageClassUniform == words[3] };
+
+				fBuffers[words[2]] = buffer;
+			}
+
+			break;
+		case kOpAccessChain:
+		case kOpInBoundsAccessChain: // type, result, base, indices...
+			if (count > 4U)
+			{
+				auto constant = fConstants.find( words[4] );
+
+				if (constant != fConstants.end())
+				{
+					Use( words[3], constant->second );
+				}
+			}
+
+			break;
+		case kOpLoad: // type, result, pointer
+			if (count > 3U && fBuffers.count( words[3] )) // the whole thing
+			{
+				for (auto & name : fNames)
+				{
+					if (name.first.first == fBuffers[words[3]].fStruct)
+					{
+						Use( words[3], name.first.second );
+					}
+				}
+			}
+
 			break;
 		default:
 			break;
+		}
+
+		pos += count;
 	}
 }
 
-static void
-GetSamplersAndAssignStages( spirv_cross::CompilerGLSL & comp, const spirv_cross::Resource & sampler, VulkanCompilerMaps & maps, shaderc_shader_kind kind )
+void
+BufferReflection::Use( uint32_t variable, uint32_t member )
 {
-	const spirv_cross::SPIRType & type = comp.get_type_from_variable( sampler.id );
-	std::vector< U32 > counts;
+	auto iter = fBuffers.find( variable );
 
-	for (uint32_t i = 0; i < type.array.size(); ++i)
+	if (iter != fBuffers.end())
 	{
-		counts.push_back( type.array[i] );
+		fUsed[Member( iter->second.fStruct, member )] = iter->second.fIsUniform;
+
+		if (!iter->second.fIsUniform)
+		{
+			fHasPushConstants = true;
+		}
 	}
+}
 
-	auto iter = maps.samplers.insert( std::make_pair( sampler.name, VulkanCompilerMaps::SamplerValue( type.image, counts ) ) );
+void
+BufferReflection::AddMembers( VulkanCompilerMaps & maps ) const
+{
+	for (auto & used : fUsed)
+	{
+		auto name = fNames.find( used.first );
+		auto offset = fOffsets.find( used.first );
 
-	iter.first->second.fStages |= 1U << kind;
+		if (name != fNames.end() && offset != fOffsets.end())
+		{
+			// TODO: ensure no clashes when found in both stages
+			maps.buffer_values.insert( std::make_pair( name->second, VulkanProgram::Location( offset->second, 1U, used.second ) ) );
+		}
+	}
 }
 
 void
@@ -1051,35 +1094,46 @@ VulkanProgram::Compile( int ikind, ShaderCode & code, VulkanCompilerMaps & maps,
 
 	const std::string & codeStr = code.GetString();
 
-	shaderc_compilation_result_t result = shaderc_compile_into_spv( fContext->GetCompiler(), codeStr.data(), codeStr.size(), kind, what, "main", fContext->GetCompileOptions() );
-	shaderc_compilation_status status = shaderc_result_get_compilation_status( result );
+	std::vector< uint32_t > spirv;
 
-	if (shaderc_compilation_status_success == status)
+	if (!fContext->FindShader( kind, codeStr, spirv ))
 	{
-// TODO: the following is also roughly the Rtt_USE_PRECOMPILED_SHADERS logic we would need, making the proper substitutions for the shaderc_* bits:
-		const uint32_t * ir = reinterpret_cast< const uint32_t * >( shaderc_result_get_bytes( result ) );
+		shaderc_compiler * compiler = fContext->GetCompiler();
+		shaderc_compilation_result_t result = shaderc_compile_into_spv( compiler, codeStr.data(), codeStr.size(), kind, what, "main", fContext->GetCompileOptions() );
+
+		if (shaderc_compilation_status_success == shaderc_result_get_compilation_status( result ))
+		{
+			const uint32_t * words = reinterpret_cast< const uint32_t * >( shaderc_result_get_bytes( result ) );
+
+			spirv.assign( words, words + shaderc_result_get_length( result ) / sizeof( uint32_t ) );
+
+			fContext->AddShader( kind, codeStr, spirv.data(), spirv.size() );
+		}
+
+		else
+		{
+			state.SetError( "%s", shaderc_result_get_error_message( result ) );
+		}
+
+		shaderc_result_release( result );
+	}
+
+	if (!spirv.empty())
+	{
+// TODO: the following is also roughly the Rtt_USE_PRECOMPILED_SHADERS logic we would need
 		VkShaderModuleCreateInfo createShaderModuleInfo = {};
 
 		createShaderModuleInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-		createShaderModuleInfo.codeSize = shaderc_result_get_length( result );
-		createShaderModuleInfo.pCode = ir;
+		createShaderModuleInfo.codeSize = spirv.size() * sizeof( uint32_t );
+		createShaderModuleInfo.pCode = spirv.data();
 
-		spirv_cross::CompilerGLSL comp( ir, createShaderModuleInfo.codeSize / 4U );
-		spirv_cross::ShaderResources resources = comp.get_shader_resources();
+		BufferReflection reflection( spirv );
 
-		for (auto & buffer : resources.uniform_buffers)
-		{
-			GetUniformBufferMembersAndAssignStages( comp, buffer, maps, kind );
-		}
-		
-		for (auto & buffer : resources.push_constant_buffers) // 0 or 1
-		{
-			GetPushConstantMembersAndAssignStages(  comp, buffer, maps, kind, fPushConstantStages );
-		}
+		reflection.AddMembers( maps );
 
-		for (auto & sampler : resources.sampled_images)
+		if (reflection.HasPushConstants())
 		{
-			GetSamplersAndAssignStages( comp, sampler, maps, kind );
+			fPushConstantStages |= isVertexSource ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT;
 		}
 
 		if (VK_SUCCESS != vkCreateShaderModule( fContext->GetDevice(), &createShaderModuleInfo, fContext->GetAllocator(), &module ))
@@ -1087,13 +1141,6 @@ VulkanProgram::Compile( int ikind, ShaderCode & code, VulkanCompilerMaps & maps,
 			state.SetError( "Failed to create shader module!" );
 		}
 	}
-
-	else
-	{
-		state.SetError( shaderc_result_get_error_message( result ) );
-	}
-
-	shaderc_result_release( result );
 }
 
 static bool
@@ -1177,7 +1224,7 @@ VulkanProgram::SearchForFreeRows( const UserdataValue values[], UserdataPosition
 const char *
 VulkanProgram::PrepareTotalTimeReplacement( UserdataValue values[], int index, std::string & replacement )
 {
-	replacement = "float u_UserData";
+	replacement = "float UserData"; // n.b. as in AddToString(), not the name used in the kernel
 
 	replacement += '0' + values[index].fIndex;
 	replacement += ';';
@@ -1188,7 +1235,7 @@ VulkanProgram::PrepareTotalTimeReplacement( UserdataValue values[], int index, s
 static void
 PadVector( std::string & str, U32 lastUpTo, U32 & paddingCount)
 {
-	const char * padding[] = { "vec3 pad", "vec2 pad" "float pad" };
+	const char * padding[] = { "vec3 pad", "vec2 pad", "float pad" };
 
 	str += padding[lastUpTo - 1];
 	str += '0' + paddingCount;
@@ -1248,8 +1295,8 @@ VulkanProgram::InstallDeclaredUserData( ShaderCode & code, const std::vector< Us
 {
 	for (auto && iter = declarations.rbegin(); iter != declarations.rend(); ++iter)
 	{
-		const char suffix[] = { '0' + iter->fValue->fIndex, 0 };
-		std::string declaration = (prefix1 + suffix) + (prefix2 + suffix);
+		const char suffix[] = { char( '0' + iter->fValue->fIndex ), 0 };
+		std::string declaration = '\n' + (prefix1 + suffix) + (prefix2 + suffix) + '\n'; // n.b. there might be more code on the line
 
 		if (iter->fLength)
 		{
@@ -1258,7 +1305,7 @@ VulkanProgram::InstallDeclaredUserData( ShaderCode & code, const std::vector< Us
 
 		else
 		{
-			code.Insert( iter->fPosition + codeExtra, declaration + '\n' );
+			code.Insert( iter->fPosition + codeExtra, declaration );
 		}
 	}
 }
@@ -1418,7 +1465,12 @@ VulkanProgram::UpdateShaderSource( VulkanCompilerMaps & maps, Program* program, 
 
 		size_t fpos = fragmentCode.Find( "#define USING_GL_FRAG_COORD 0", 0U );
 
-		if (std::string::npos == fpos)
+		if (Program::kWireframe == version)
+		{
+			// n.b. not based on the shell
+		}
+
+		else if (std::string::npos == fpos)
 		{
 			fragmentCompileState.SetError( "Unable to find gl_FragCoord stub" );
 		}
@@ -1461,8 +1513,7 @@ VulkanProgram::UpdateShaderSource( VulkanCompilerMaps & maps, Program* program, 
 				positions[i].fValue = &values[i];
 			}
 
-			const VkPhysicalDeviceLimits & limits = fContext->GetDeviceDetails().properties.limits;
-			auto findResult = SearchForFreeRows( values, positions, limits.maxPushConstantsSize / 16 - 6 ); // cf. shell_default_vulkan.lua
+			auto findResult = SearchForFreeRows( values, positions, fContext->GetPushConstantsSize() / 16U - 6U ); // cf. shell_default_vulkan.lua
 
 			std::sort( positions, positions + 4 ); // sort from lowest (row, offset) to highest
 

@@ -81,6 +81,7 @@ settings =
 		coronaWindowMovesWhenKeyboardAppears = false,
 		initialSystemUiVisibility = "",
 		edgeToEdge = false,
+		backend = "gl",
 		facebookAppId = "",  -- Both camel case and pascal case are accepted.
 		FacebookAppID = "",
 

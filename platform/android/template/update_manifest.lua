@@ -98,6 +98,7 @@ local facebookAppId = false
 local coronaWindowMovesWhenKeyboardAppears = false
 local initialSystemUiVisibility = nil
 local edgeToEdge = false
+local backend = nil
 local allowAppsReadOnlyAccessToFiles = true
 local strings = {}
 local apkFiles = { "...NONE..." } -- necessary due to the way ant treats empty filelists
@@ -546,6 +547,11 @@ if "table" == type(buildSettings) then
 			edgeToEdge = buildSettings.android.edgeToEdge
 		end
 
+		-- Fetch the "backend" to render with. This is OpenGL unless set to one of these.
+		if buildSettings.android.backend == "wantVulkan" or buildSettings.android.backend == "requireVulkan" then
+			backend = buildSettings.android.backend
+		end
+
 		-- Fetch a flag indicating if Corona's FileContentProvider should provide public read-only access to files.
 		if type(buildSettings.android.allowAppsReadOnlyAccessToFiles) == "boolean" then
 			allowAppsReadOnlyAccessToFiles = buildSettings.android.allowAppsReadOnlyAccessToFiles
@@ -738,6 +744,13 @@ if edgeToEdge then
 	stringBuffer = '<meta-data android:name="edgeToEdge" android:value="true" />'
 end
 manifestKeys.USER_EDGE_TO_EDGE = stringBuffer
+
+-- Create a meta-data tag for the rendering backend, only when it is not OpenGL.
+stringBuffer = ""
+if backend then
+	stringBuffer = '<meta-data android:name="backend" android:value="' .. backend .. '" />'
+end
+manifestKeys.USER_BACKEND = stringBuffer
 
 -- Create a "largeHeap" application tag attribute if set.
 stringBuffer = ""

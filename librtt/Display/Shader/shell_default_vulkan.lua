@@ -214,7 +214,7 @@ P_COLOR vec4 FragmentKernel( P_UV vec2 texCoord );
 void main()
 {
 #if USING_GL_FRAG_COORD // we use FRAG_COORD as a kludge to "hide" the GL variable
-    internal_FragCoord = vec2( FRAG_COORD.x, ubo.ContentSize.y - FRAG_COORD.y );
+    internal_FragCoord = vec2( FRAG_COORD.x, abs( ubo.ContentSize.y - FRAG_COORD.y ) );
 #endif
 
 #ifdef TEX_COORD_Z

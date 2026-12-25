@@ -116,15 +116,18 @@ VulkanGeometry::Update( CPUResource* resource )
 void
 VulkanGeometry::Destroy()
 {
-	if (fMappedVertices)
+	fMappedVertices = NULL; // n.b. freeing the memory also unmaps it
+
+	if (fVertexBufferData || fIndexBufferData)
 	{
-		vkUnmapMemory( fContext->GetDevice(), fVertexBufferData->GetMemory() );
+		VulkanBufferData * vertexBufferData = fVertexBufferData, * indexBufferData = fIndexBufferData;
 
-		fMappedVertices = NULL;
+		fContext->Discard( [vertexBufferData, indexBufferData]()
+		{
+			Rtt_DELETE( vertexBufferData );
+			Rtt_DELETE( indexBufferData );
+		} );
 	}
-
-	Rtt_DELETE( fVertexBufferData );
-	Rtt_DELETE( fIndexBufferData );
 
 	fVertexBufferData = fIndexBufferData = NULL;
 	fResource = NULL;
@@ -152,7 +155,7 @@ VulkanGeometry::Bind( VulkanRenderer & renderer, VkCommandBuffer commandBuffer )
 
 	vkCmdBindVertexBuffers( commandBuffer, 0U, 1U, &vertexBuffer, &offset );
 
-	if (fIndexBufferData != VK_NULL_HANDLE)
+	if (fIndexBufferData)
 	{
 		vkCmdBindIndexBuffer( commandBuffer, fIndexBufferData->GetBuffer(), 0U, VK_INDEX_TYPE_UINT16 );
 	}

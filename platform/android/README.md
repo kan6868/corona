@@ -37,3 +37,21 @@ Native libraries can be built with ThinLTO. It is off by default:
 ```bash
 ./gradlew -Psolar2dLto=true ...
 ```
+
+## Vulkan
+
+The native libraries can include the Vulkan backend. It is off by default:
+
+```bash
+./gradlew -Psolar2dVulkan=true ...
+```
+
+Shaders are translated on the device, by the shaderc that comes with the NDK as source. The first build compiles it for each ABI, which takes a few minutes and writes to `sources/third_party/shaderc` in the NDK.
+
+An app still renders with OpenGL unless its `build.settings` asks for something else:
+
+```lua
+settings = { android = { backend = "wantVulkan" } }
+```
+
+With `"wantVulkan"` the app falls back to OpenGL before Android 10, or when Vulkan does not start. `"requireVulkan"` tries on any version, and does not fall back. Plugins that call OpenGL themselves do not work with Vulkan.

@@ -7,6 +7,52 @@ set(COMMON_COMPILER_FLAGS "-Wno-deprecated -O3 -fstrict-aliasing -fvisibility=hi
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILER_FLAGS} -std=c++14")
 set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   ${COMMON_COMPILER_FLAGS}")
 
+# Vulkan backend. Off by default. Enable it with "gradlew -Psolar2dVulkan=true ..."
+# Shaders are translated on the device, with the shaderc that comes with the NDK as source. It is built once per ABI, cf.
+# https://developer.android.com/ndk/guides/graphics/shader-compilers
+option(SOLAR2D_VULKAN "Include the Vulkan backend" OFF)
+if(SOLAR2D_VULKAN)
+	set(SHADERC_ROOT "${ANDROID_NDK}/sources/third_party/shaderc" CACHE PATH "Where to find shaderc and its Android.mk")
+	set(SHADERC_LIB "${SHADERC_ROOT}/libs/c++_static/${ANDROID_ABI}/libshaderc.a" CACHE FILEPATH "shaderc, along with everything it needs")
+
+	if(NOT EXISTS "${SHADERC_LIB}")
+		if(NOT EXISTS "${SHADERC_ROOT}/Android.mk")
+			message(FATAL_ERROR "This NDK comes without shaderc. Set SHADERC_ROOT to a copy of https://github.com/google/shaderc")
+		endif()
+		if(CMAKE_HOST_SYSTEM_NAME MATCHES "Windows")
+			set(NDK_BUILD "${ANDROID_NDK}/ndk-build.cmd")
+		else()
+			set(NDK_BUILD "${ANDROID_NDK}/ndk-build")
+		endif()
+		message(STATUS "Building shaderc for ${ANDROID_ABI}, this takes a few minutes")
+		execute_process(
+			COMMAND "${NDK_BUILD}" NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk APP_STL:=c++_static APP_ABI=${ANDROID_ABI} APP_PLATFORM=${ANDROID_PLATFORM} libshaderc_combined -j4
+			WORKING_DIRECTORY "${SHADERC_ROOT}"
+			RESULT_VARIABLE SHADERC_RESULT
+		)
+		if(NOT SHADERC_RESULT EQUAL 0 OR NOT EXISTS "${SHADERC_LIB}")
+			message(FATAL_ERROR "Unable to build shaderc (${SHADERC_RESULT}), expected ${SHADERC_LIB}")
+		endif()
+	endif()
+
+	add_definitions(-DRtt_VULKAN -DVK_USE_PLATFORM_ANDROID_KHR)
+	include_directories("${CORONA_ROOT}/external/vulkan/Include") # Vulkan and shaderc
+	set(VULKAN_SOURCES
+		${CORONA_ROOT}/librtt/Renderer/Rtt_ShaderCode.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanCommandBuffer.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanContext.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanFrameBufferObject.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanGeometry.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanProgram.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanRenderer.cpp
+		${CORONA_ROOT}/librtt/Renderer/Rtt_VulkanTexture.cpp
+		${CORONA_ROOT}/external/vulkan/utils/volk.c
+		${Lua2CppOutputDir}/shell_default_vulkan.cpp
+	)
+	set(VULKAN_LUA_SOURCES "${CORONA_ROOT}/librtt/Display/Shader/shell_default_vulkan.lua")
+	set(VULKAN_LIBS "${SHADERC_LIB}" android) # n.b. libvulkan.so itself is loaded at runtime, for devices without it
+endif()
+
 add_definitions(
 	-DALMIXER_COMPILE_WITHOUT_SDL
 	-DAVOID_TABLES
@@ -173,6 +219,7 @@ SET( LUA_SOURCES
 	"${CORONA_ROOT}/librtt/Display/Shader/kernel_generator_stripes_gl.lua"
 	"${CORONA_ROOT}/librtt/Display/Shader/kernel_generator_sunbeams_gl.lua"
 	"${CORONA_ROOT}/librtt/Display/Shader/shell_default_gl.lua"
+	${VULKAN_LUA_SOURCES}
 	"${CORONA_ROOT}/external/lpeg/re.lua"
 )
 
@@ -202,6 +249,7 @@ ENDFOREACH()
 
 
 add_library( corona SHARED
+		${VULKAN_SOURCES}
 		jni/importgl.c
 		jni/JavaToNativeBridge.cpp
 		jni/JavaToNativeShim.cpp
@@ -742,4 +790,4 @@ endif()
 if(COMMAND solar2d_enable_lto)
 	solar2d_enable_lto(corona)
 endif()
-target_link_libraries ( corona lua jnlua5.1 mpg123 OpenAL almixer cpufeatures GLESv2 EGL jnigraphics dl log z OpenSLES )
+target_link_libraries ( corona ${VULKAN_LIBS} lua jnlua5.1 mpg123 OpenAL almixer cpufeatures GLESv2 EGL jnigraphics dl log z OpenSLES )

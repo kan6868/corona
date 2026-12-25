@@ -43,11 +43,13 @@ class VulkanTexture : public GPUResource
 
 	public:
 		void CopyBufferToImage( VkBuffer buffer, VkImage image, uint32_t width, uint32_t height );
-		bool Load( Texture * texture, VkFormat format, const VulkanBufferData & bufferData, U32 mipLevels );
-		static bool TransitionImageLayout( VulkanContext * context, VkImage image, VkFormat format, VkImageLayout oldLayout, VkImageLayout newLayout, uint32_t mipLevels, VkCommandBuffer = VK_NULL_HANDLE );
+		bool Load( Texture * texture, VkFormat format, const VulkanBufferData & bufferData, U32 mipLevels, bool mightBeInUse = false );
+		static bool TransitionImageLayout( VulkanContext * context, VkImage image, VkFormat format, VkImageLayout oldLayout, VkImageLayout newLayout, uint32_t mipLevels, VkCommandBuffer = VK_NULL_HANDLE, bool mightBeInUse = false );
+		static VkDeviceSize GetUploadSize( const Texture * texture );
 
 		VkImage GetImage() const { return fData.fImage; }
 		VkImageView GetImageView() const { return fData.fView; }
+		VkImageView GetAttachmentView() const { return fAttachmentView; }
 		VkSampler GetSampler() const { return fSampler; }
 		VkFormat GetFormat() const { return fFormat; }
 
@@ -75,7 +77,10 @@ class VulkanTexture : public GPUResource
 		ImageData fData;
 		VulkanContext * fContext;
 		VkSampler fSampler;
+		VkImageView fAttachmentView; // render targets only
 		VkFormat fFormat;
+		U32 fWidth;
+		U32 fHeight;
 //		uint32_t fMipLevels;
 };
 

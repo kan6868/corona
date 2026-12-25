@@ -19,6 +19,7 @@
 #include "Renderer/Rtt_FrameBufferObject.h"
 #include "Display/Rtt_BufferBitmap.h"
 #include "Core/Rtt_Assert.h"
+#include <algorithm>
 
 // ----------------------------------------------------------------------------
 
@@ -76,36 +77,33 @@ BufferData::Wipe()
 
 BufferDescriptor::BufferDescriptor( VulkanContext * context, VkDescriptorPool pool, VkDescriptorSetLayout setLayout, VkDescriptorType type, size_t count, size_t size )
 :	Descriptor( setLayout ),
-	fLastSet( VK_NULL_HANDLE ),
+	fContext( context ),
+	fPool( pool ),
+	fUsageFlags( 0 ),
 	fType( type ),
 	fDynamicAlignment( 0U ),
 	fWorkspace( NULL ),
 	fIndex( 0U ),
 	fOffset( 0U ),
-	fLastOffset( 0U ),
 	fAtomSize( 0U ),
 	fBufferSize( 0U ),
 	fRawSize( size ),
 	fNonCoherentRawSize( size ),
-	fWritten( 0U ),
-	fMarkWritten( false )
+	fHasContents( false )
 {
 	const VkPhysicalDeviceLimits & limits = context->GetProperties().limits;
-	VulkanBufferData bufferData( context->GetDevice(), context->GetAllocator() );
-
-	VkBufferUsageFlags usageFlags = 0;
 	uint32_t alignment = 0U, maxSize = ~0U;
 
 	if (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER == type || VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC == type)
 	{
-		usageFlags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+		fUsageFlags = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
 		alignment = limits.minUniformBufferOffsetAlignment;
 		maxSize = limits.maxUniformBufferRange;
 	}
 
 	else if (VK_DESCRIPTOR_TYPE_STORAGE_BUFFER == type || VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC == type)
 	{
-		usageFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+		fUsageFlags = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 		alignment = limits.minStorageBufferOffsetAlignment;
 		maxSize = limits.maxStorageBufferRange;
 	}
@@ -116,7 +114,13 @@ BufferDescriptor::BufferDescriptor( VulkanContext * context, VkDescriptorPool po
 
 	if (isDynamic && alignment > 0U)
 	{
-		fDynamicAlignment = (fDynamicAlignment + alignment - 1) & ~(alignment - 1);
+		// each entry is also flushed on its own, so has to begin on an atom (both are powers of two)
+		if (alignment < limits.nonCoherentAtomSize)
+		{
+			alignment = limits.nonCoherentAtomSize;
+		}
+
+		fDynamicAlignment = (fDynamicAlignment + alignment - 1) & ~VkDeviceSize( alignment - 1 );
 	}
 
 	fAtomSize = limits.nonCoherentAtomSize;
@@ -132,73 +136,75 @@ BufferDescriptor::BufferDescriptor( VulkanContext * context, VkDescriptorPool po
 
 	fBufferSize = isDynamic ? U32( count * fDynamicAlignment ) : fRawSize;
 
-	U32 n = fBufferSize / maxSize + (fBufferSize % maxSize ? 1 : 0);
-
-	if (n > 1U)
+	if (fBufferSize > maxSize)
 	{
-		fBufferSize = maxSize;
+		fBufferSize = isDynamic ? maxSize - maxSize % fDynamicAlignment : maxSize;
 	}
 
 // ^^ TODO: this is somewhat limiting for SSBO case
 
-	for (U32 i = 0; i < n; ++i)
+	AddBuffer();
+}
+
+// The number of entries depends on the scene, so rather than having a limit we add further buffers of the same size.
+bool
+BufferDescriptor::AddBuffer()
+{
+	VulkanBufferData bufferData( fContext->GetDevice(), fContext->GetAllocator() );
+
+	if (!fContext->CreateBuffer( fBufferSize, fUsageFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, bufferData ))
 	{
-		if (context->CreateBuffer( fBufferSize, usageFlags, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, bufferData ))
-		{
-			BufferData buffer;
+		Rtt_TRACE_SIM(( "ERROR: Failed to create buffer" ));
 
-			buffer.fMapped = context->MapData( bufferData.GetMemory() );
-			buffer.fData = bufferData.Extract( NULL );
-
-			VkDescriptorSetAllocateInfo allocInfo = {};
-
-			allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-			allocInfo.descriptorPool = pool;
-			allocInfo.descriptorSetCount = 1U;
-			allocInfo.pSetLayouts = &fSetLayout;
-
-			if (VK_SUCCESS == vkAllocateDescriptorSets( context->GetDevice(), &allocInfo, &buffer.fSet ))
-			{
-				VkWriteDescriptorSet descriptorWrite = {};
-				VkDescriptorBufferInfo bufferInfo = {};
-
-				bufferInfo.buffer = buffer.fData->GetBuffer();
-				bufferInfo.range = fRawSize;// BufferSize;
-
-				descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-				descriptorWrite.descriptorCount = 1U;
-				descriptorWrite.descriptorType = type;
-				descriptorWrite.dstSet = buffer.fSet;
-				descriptorWrite.pBufferInfo = &bufferInfo;
-
-				vkUpdateDescriptorSets( context->GetDevice(), 1U, &descriptorWrite, 0U, NULL );
-
-				fBuffers.push_back( buffer );
-			}
-
-			else
-			{
-				buffer.Wipe();
-
-				Rtt_TRACE_SIM(( "ERROR: Failed to allocate buffer descriptor" ));
-			}
-		}
-
-		else
-		{
-			Rtt_TRACE_SIM(( "ERROR: Failed to create buffer" ));
-
-			break;
-		}
+		return false;
 	}
+
+	BufferData buffer;
+
+	buffer.fMapped = fContext->MapData( bufferData.GetMemory() );
+	buffer.fData = bufferData.Extract( NULL );
+
+	VkDescriptorSetAllocateInfo allocInfo = {};
+
+	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocInfo.descriptorPool = fPool;
+	allocInfo.descriptorSetCount = 1U;
+	allocInfo.pSetLayouts = &fSetLayout;
+
+	if (VK_SUCCESS != vkAllocateDescriptorSets( fContext->GetDevice(), &allocInfo, &buffer.fSet ))
+	{
+		buffer.Wipe();
+
+		Rtt_TRACE_SIM(( "ERROR: Failed to allocate buffer descriptor" ));
+
+		return false;
+	}
+
+	VkWriteDescriptorSet descriptorWrite = {};
+	VkDescriptorBufferInfo bufferInfo = {};
+
+	bufferInfo.buffer = buffer.fData->GetBuffer();
+	bufferInfo.range = fRawSize;// BufferSize;
+
+	descriptorWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	descriptorWrite.descriptorCount = 1U;
+	descriptorWrite.descriptorType = fType;
+	descriptorWrite.dstSet = buffer.fSet;
+	descriptorWrite.pBufferInfo = &bufferInfo;
+
+	vkUpdateDescriptorSets( fContext->GetDevice(), 1U, &descriptorWrite, 0U, NULL );
+
+	fBuffers.push_back( buffer );
+
+	return true;
 }
 
 void
 BufferDescriptor::Reset( VkDevice )
 {
-	fLastSet = VK_NULL_HANDLE;
-	fIndex = fOffset = fLastOffset = 0U;
-	fDirty = fWritten = 0U;
+	fIndex = fOffset = 0U;
+	fDirty = 0U;
+	fHasContents = false;
 }
 
 void
@@ -218,65 +224,45 @@ BufferDescriptor::SetWorkspace( void * workspace )
 	fWorkspace = static_cast< U8 * >( workspace );
 }
 
-void
-BufferDescriptor::TryToAddMemory( std::vector< VkMappedMemoryRange > & ranges, VkDescriptorSet sets[], size_t & count )
+bool
+BufferDescriptor::AddMemory( VkMappedMemoryRange & range, VkDescriptorSet & set, uint32_t & dynamicOffset )
 {
+	if (fIndex >= fBuffers.size() && !AddBuffer())
+	{
+		return false;
+	}
+
 	const BufferData & buffer = fBuffers[fIndex];
-	bool allWritten = (fWritten & fDirty) == fDirty;
 
-	if (!allWritten)
+	memcpy( static_cast< U8 * >( buffer.fMapped ) + fOffset, fWorkspace, fRawSize );
+
+	bool isLast = fOffset + fDynamicAlignment >= fBufferSize;
+
+	range = {};
+
+	range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
+	range.memory = buffer.fData->GetMemory();
+	range.offset = fOffset;
+	range.size = isLast ? VK_WHOLE_SIZE : fNonCoherentRawSize;
+
+	set = buffer.fSet;
+	dynamicOffset = fOffset;
+
+	if (isLast)
 	{
-		bool dynamicBuffer = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC == fType || VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC == fType;
+		fOffset = 0U;
 
-		if (dynamicBuffer && fIndex == fBuffers.size())
-		{
-			Rtt_TRACE_SIM(( "ERROR: Failed to add memory: buffer full!" ));
-
-			return; // TODO: much more than this needs hardening
-		}
-
-		memcpy( static_cast< U8 * >( buffer.fMapped ) + fOffset, fWorkspace, fRawSize );
-			
-		VkMappedMemoryRange range = {};
-
-		bool isFull = fOffset + fNonCoherentRawSize >= fBufferSize;
-
-		range.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE;
-		range.memory = buffer.fData->GetMemory();
-		range.offset = fOffset; // TODO: must be multiple of atom size... how to handle if alignment disagrees?
-		range.size =  isFull ? VK_WHOLE_SIZE : fNonCoherentRawSize;
-
-		ranges.push_back( range );
-
-		fLastSet = buffer.fSet;
-		fLastOffset = fOffset;
-
-		if (dynamicBuffer)
-		{
-			if (isFull)
-			{
-				fOffset = 0U;
-
-				++fIndex;
-			}
-
-			else
-			{
-				fOffset += U32( fDynamicAlignment );
-			}
-		}
+		++fIndex;
 	}
 
-	sets[count++] = allWritten ? fLastSet : buffer.fSet;
-}
-	
-void
-BufferDescriptor::TryToAddDynamicOffset( uint32_t offsets[], size_t & count )
-{
-	if (VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC == fType || VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC == fType)
+	else
 	{
-		offsets[count++] = (fWritten & fDirty) == fDirty ? fLastOffset : fOffset;
+		fOffset += U32( fDynamicAlignment );
 	}
+
+	fHasContents = true;
+
+	return true;
 }
 
 static VkDescriptorPool
@@ -305,28 +291,6 @@ AddPool( VulkanContext * context, const VkDescriptorPoolSize * sizes, uint32_t s
 	}
 }
 
-TexturesDescriptor::TexturesDescriptor( VulkanContext * context, VkDescriptorSetLayout setLayout )
-:	Descriptor( setLayout )
-{
-	const U32 arrayCount = 1024U; // TODO: is this how to allocate this? (maybe arrays are just too complex / wasteful for the common case)
-	const U32 descriptorCount = arrayCount * 5U; // 2 + 3 masks (TODO: but could be more flexible? e.g. already reflected in VulkanProgram)
-
-	VkDescriptorPoolSize poolSize;
-
-	poolSize.descriptorCount = descriptorCount;
-	poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-
-	fPool = AddPool( context, &poolSize, 1U, arrayCount );
-}
-
-void
-TexturesDescriptor::Reset( VkDevice device )
-{
-	vkResetDescriptorPool( device, fPool, 0 );
-
-	fDirty = 0U;
-}
-
 static void
 WipeDescriptorPool( VkDevice device, VkDescriptorPool pool, const VkAllocationCallbacks * allocator )
 {
@@ -337,10 +301,91 @@ WipeDescriptorPool( VkDevice device, VkDescriptorPool pool, const VkAllocationCa
 	}
 }
 
+TexturesDescriptor::TexturesDescriptor( VulkanContext * context, VkDescriptorSetLayout setLayout )
+:	Descriptor( setLayout ),
+	fIndex( 0U )
+{
+	AddTexturesPool( context );
+}
+
+bool
+TexturesDescriptor::AddTexturesPool( VulkanContext * context )
+{
+	const U32 arrayCount = 1024U; // TODO: is this how to allocate this? (maybe arrays are just too complex / wasteful for the common case)
+	const U32 descriptorCount = arrayCount * 5U; // 2 + 3 masks (TODO: but could be more flexible? e.g. already reflected in VulkanProgram)
+
+	VkDescriptorPoolSize poolSize;
+
+	poolSize.descriptorCount = descriptorCount;
+	poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+
+	VkDescriptorPool pool = AddPool( context, &poolSize, 1U, arrayCount );
+
+	if (VK_NULL_HANDLE == pool)
+	{
+		return false;
+	}
+
+	fPools.push_back( pool );
+
+	return true;
+}
+
+// As with the buffers, add pools as needed: a scene may switch textures any number of times.
+VkDescriptorSet
+TexturesDescriptor::AllocateSet( VulkanContext * context )
+{
+	VkDescriptorSetAllocateInfo allocInfo = {};
+
+	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	allocInfo.descriptorSetCount = 1U;
+	allocInfo.pSetLayouts = &fSetLayout;
+
+	for (; fIndex < fPools.size() || AddTexturesPool( context ); ++fIndex)
+	{
+		VkDescriptorSet set = VK_NULL_HANDLE;
+
+		allocInfo.descriptorPool = fPools[fIndex];
+
+		VkResult result = vkAllocateDescriptorSets( context->GetDevice(), &allocInfo, &set );
+
+		if (VK_SUCCESS == result)
+		{
+			return set;
+		}
+
+		else if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)
+		{
+			break;
+		}
+	}
+
+	Rtt_TRACE_SIM(( "ERROR: Failed to allocate texture descriptor set!" ));
+
+	return VK_NULL_HANDLE;
+}
+
+void
+TexturesDescriptor::Reset( VkDevice device )
+{
+	for (VkDescriptorPool pool : fPools)
+	{
+		vkResetDescriptorPool( device, pool, 0 );
+	}
+
+	fIndex = 0U;
+	fDirty = 0U;
+}
+
 void
 TexturesDescriptor::Wipe( VkDevice device, const VkAllocationCallbacks * allocator )
 {
-	WipeDescriptorPool( device, fPool, allocator );
+	for (VkDescriptorPool pool : fPools)
+	{
+		WipeDescriptorPool( device, pool, allocator );
+	}
+
+	fPools.clear();
 }
 
 FrameResources::FrameResources()
@@ -349,7 +394,6 @@ FrameResources::FrameResources()
 	fTextures( NULL ),
 	fCommands( VK_NULL_HANDLE ),
 	fImageAvailable( VK_NULL_HANDLE ),
-	fRenderFinished( VK_NULL_HANDLE ),
 	fFence( VK_NULL_HANDLE )
 {
 }
@@ -372,11 +416,6 @@ FrameResources::AddSynchronizationObjects( VkDevice device, const VkAllocationCa
 	createSemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 
 	if (VK_SUCCESS != vkCreateSemaphore( device, &createSemaphoreInfo, allocator, &fImageAvailable ))
-	{
-		// TODO...
-	}
-
-	if (VK_SUCCESS != vkCreateSemaphore( device, &createSemaphoreInfo, allocator, &fRenderFinished ))
 	{
 		// TODO...
 	}
@@ -420,11 +459,9 @@ FrameResources::CleanUpSynchronizationObjects( VkDevice device, const VkAllocati
 {
 	vkDestroyFence( device, fFence, allocator );
 	vkDestroySemaphore( device, fImageAvailable, allocator );
-	vkDestroySemaphore( device, fRenderFinished, allocator );
 
 	fFence = VK_NULL_HANDLE;
 	fImageAvailable = VK_NULL_HANDLE;
-	fRenderFinished = VK_NULL_HANDLE;
 }
 
 VulkanRenderer::VulkanRenderer( Rtt_Allocator* allocator, VulkanContext * context, void (*invalidate)(void *), void * display )
@@ -448,10 +485,20 @@ VulkanRenderer::VulkanRenderer( Rtt_Allocator* allocator, VulkanContext * contex
 	fFrontCommandBuffer = Rtt_NEW( allocator, VulkanCommandBuffer( allocator, *this ) );
 	fBackCommandBuffer = Rtt_NEW( allocator, VulkanCommandBuffer( allocator, *this ) );
 
+	// Only 128 bytes are guaranteed, and many mobile devices have no more. VulkanProgram moves the user data to
+	// a uniform buffer when it does not fit.
+	fPushConstantsSize = context->GetPushConstantsSize();
+
+	context->WarmUpCompiler();
+	context->SetWillDestroySurface( [this]()
+	{
+		TearDownSwapchain();
+	} );
+
 	VkPushConstantRange pushConstantRange;
 
 	pushConstantRange.offset = 0U;
-	pushConstantRange.size = sizeof( VulkanPushConstants );
+	pushConstantRange.size = fPushConstantsSize;
 	pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
 	VkDescriptorSetLayoutCreateInfo createDescriptorSetLayoutInfo = {};
@@ -566,6 +613,8 @@ VulkanRenderer::~VulkanRenderer()
 {
 	vkQueueWaitIdle( fContext->GetGraphicsQueue() );
 
+	fContext->SetWillDestroySurface( nullptr );
+
 	TearDownSwapchain();
 
 	Rtt_DELETE( fSwapchainTexture );
@@ -605,20 +654,20 @@ VulkanRenderer::BeginFrame( Real totalTime, Real deltaTime, Real contentScaleX, 
 
 	vulkanCommandBuffer->BeginFrame();
 
-	bool canContinue = VK_SUCCESS == result;
+	DropUnusedPipelines();
+
+	bool canContinue = VK_SUCCESS == result && (isCapture || VK_NULL_HANDLE != fContext->GetSurface());
 	VkSwapchainKHR swapchain = !GetSwapchainInvalid() ? fContext->GetSwapchain() : VK_NULL_HANDLE;
 
-	if (!isCapture && VK_NULL_HANDLE == swapchain)
+	if (canContinue && !isCapture && VK_NULL_HANDLE == swapchain)
 	{
-		VulkanContext::PopulateSwapchainDetails( *fContext );
+		canContinue = VulkanContext::PopulateSwapchainDetails( *fContext );
 
-	#ifdef _WIN32
 		VkExtent2D extent = fContext->GetSwapchainDetails().fExtent;
 
-		canContinue = extent.width > 0 && extent.height > 0; // not minimized?
+		canContinue = canContinue && extent.width > 0 && extent.height > 0; // not minimized?
 
 		if (canContinue)
-	#endif
 		{
 			swapchain = MakeSwapchain();
 
@@ -643,8 +692,13 @@ VulkanRenderer::BeginFrame( Real totalTime, Real deltaTime, Real contentScaleX, 
 		}
 	}
 
+	int frameIndex = fFrameIndex;
+
 	if (canContinue && vulkanCommandBuffer->Wait( fContext, &fFrameResources[fFrameIndex], !isCapture ? swapchain : VK_NULL_HANDLE ))
 	{
+		// Everything up to that frame is finished, so what got discarded then may really go.
+		fContext->BeginDiscards( frameIndex );
+
 		fFrameIndex = (fFrameIndex + 1) % kFramesInFlight;
 	}
 
@@ -664,158 +718,72 @@ VulkanRenderer::EndFrame()
 	Super::EndFrame();
 
 	SetFrameBufferObject(NULL);
-}
 
-static void
-BlitImage( VkCommandBuffer commandBuffer, VkImage srcImage, VkImage dstImage, S32 w_in_pixels, S32 h_in_pixels )
-{
-	VkOffset3D size;
-
-	size.x = w_in_pixels;
-	size.y = h_in_pixels;
-	size.z = 1U;
-
-	VkImageBlit blitRegion = {};
-
-	blitRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	blitRegion.srcSubresource.layerCount = 1U;
-	blitRegion.srcOffsets[1] = size;
-	blitRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	blitRegion.dstSubresource.layerCount = 1U;
-	blitRegion.dstOffsets[1] = size;
-
-	vkCmdBlitImage( commandBuffer, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, &blitRegion, VK_FILTER_NEAREST );
-}
-
-static void
-CopyImage( VkCommandBuffer commandBuffer, VkImage srcImage, VkImage dstImage, S32 w_in_pixels, S32 h_in_pixels )
-{
-	VkImageCopy copyRegion = {};
-
-	copyRegion.srcSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	copyRegion.srcSubresource.layerCount = 1;
-	copyRegion.dstSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-	copyRegion.dstSubresource.layerCount = 1;
-	copyRegion.extent.width = w_in_pixels;
-	copyRegion.extent.height = h_in_pixels;
-	copyRegion.extent.depth = 1U;
-
-	vkCmdCopyImage( commandBuffer, srcImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dstImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copyRegion );
-}
-
-static void
-ReadAfterBlit( uint8_t * bits, uint8_t * dataBytes, S32 w_in_pixels, S32 h_in_pixels, VkDeviceSize rowPitch )
-{
-	for (U32 y = 0; y < h_in_pixels; ++y)
-	{
-		uint8_t * line = (uint8_t *)bits + y * w_in_pixels * 4U;
-
-		memcpy( line, dataBytes, w_in_pixels * 4U );
-
-		dataBytes += rowPitch;
-	}
-}
-
-static void
-ReadAfterCopy( uint8_t * bits, uint8_t * dataBytes, S32 w_in_pixels, S32 h_in_pixels, VkDeviceSize rowPitch )
-{
-	for (U32 y = 0; y < h_in_pixels; ++y)
-	{
-		uint8_t * line = (uint8_t *)bits + y * w_in_pixels * 4U;
-		uint8_t * dataLine = dataBytes;
-
-		for (U32 x = 0; x < w_in_pixels; ++x)
-		{
-			line[0] = dataLine[3];
-			line[1] = dataLine[2];
-			line[2] = dataLine[1];
-			line[3] = dataLine[0];
-
-			line += 4;
-			dataLine += 4;
-		}
-
-		dataBytes += rowPitch;
-	}
+	fContext->UpdateCaches();
 }
 
 void
 VulkanRenderer::CaptureFrameBuffer( RenderingStream & stream, BufferBitmap & bitmap, S32 x_in_pixels, S32 y_in_pixels, S32 w_in_pixels, S32 h_in_pixels )
 {
-	// originally adapted from https://community.khronos.org/t/readpixels-on-vulkan/6797
-	// revised to follow https://github.com/SaschaWillems/Vulkan/blob/master/examples/screenshot/screenshot.cpp
-
 	VulkanContext * context = GetContext();
-
-	// n.b. currently bitmap.Width(), bitmap.Height() are always w_in_pixels, h_in_pixels
-
-	VulkanTexture::ImageData imageData = VulkanTexture::CreateImage(
-		context,
-		w_in_pixels, h_in_pixels,
-		1U,
-		VK_SAMPLE_COUNT_1_BIT,
-		VK_FORMAT_R8G8B8A8_UNORM,
-		VK_IMAGE_TILING_LINEAR,
-		VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-	);
-
-	void * data = NULL;
 	VkDevice device = context->GetDevice();
-	VkResult errorCode = vkMapMemory( device, imageData.fMemory, 0, VK_WHOLE_SIZE, 0, (void **)&data );
-	
+	VulkanBufferData bufferData( device, context->GetAllocator() );
+	VkDeviceSize size = VkDeviceSize( w_in_pixels ) * h_in_pixels * 4U;
+
+	if (!fCaptureFBO || !context->CreateBuffer( size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, bufferData ))
+	{
+		Rtt_TRACE_SIM(( "ERROR: Failed to capture framebuffer!" ));
+
+		return;
+	}
+
 	context->WaitOnFence( fCaptureFence );
 
+	// Offscreen images are not flipped, so rows come in the same order as from glReadPixels().
 	VulkanTexture * texture = static_cast< VulkanTexture * >( fCaptureFBO->GetTextureName() );
 	VkImage image = texture->GetImage();
 	VkCommandBuffer commandBuffer = context->BeginSingleTimeCommands();
+	VkBufferImageCopy region = {};
+
+	region.imageOffset.x = x_in_pixels;
+	region.imageOffset.y = y_in_pixels;
+	region.imageExtent.width = w_in_pixels;
+	region.imageExtent.height = h_in_pixels;
+	region.imageExtent.depth = 1U;
+	region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	region.imageSubresource.layerCount = 1U;
 
 	VulkanTexture::TransitionImageLayout( context, image, texture->GetFormat(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, 1U, commandBuffer );
-    VulkanTexture::TransitionImageLayout( context, imageData.fImage, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1U, commandBuffer );
-	
-	bool supportsBlit = context->GetFeatures().supportsBlit;
-
-	if (supportsBlit)
-	{
-		BlitImage( commandBuffer, image, imageData.fImage, w_in_pixels, h_in_pixels );
-	}
-
-	else
-	{
-		CopyImage( commandBuffer, image, imageData.fImage, w_in_pixels, h_in_pixels );
-	}
-
+	vkCmdCopyImageToBuffer( commandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, bufferData.GetBuffer(), 1U, &region );
 	VulkanTexture::TransitionImageLayout( context, image, texture->GetFormat(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 1U, commandBuffer );
-	VulkanTexture::TransitionImageLayout( context, imageData.fImage, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, 1U, commandBuffer );
 
 	context->EndSingleTimeCommands( commandBuffer );
 
-	VkImageSubresource subResource = {};
-	
-	subResource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+	const U8 * src = static_cast< const U8 * >( context->MapData( bufferData.GetMemory() ) );
+	U8 * dst = static_cast< U8 * >( bitmap.WriteAccess() );
 
-	VkSubresourceLayout subResourceLayout;
-
-	vkGetImageSubresourceLayout( device, imageData.fImage, &subResource, &subResourceLayout );
-
-	uint8_t * bits = (uint8_t *)bitmap.WriteAccess();
-	uint8_t * dataBytes = (uint8_t *)data + subResourceLayout.offset;
-
-	if (supportsBlit)
+	if (src && dst)
 	{
-		ReadAfterBlit( bits, dataBytes, bitmap.Width(), bitmap.Height(), subResourceLayout.rowPitch );
+		const bool isBGRA = VK_FORMAT_B8G8R8A8_UNORM == texture->GetFormat();
+		const int r = isBGRA ? 2 : 0, b = isBGRA ? 0 : 2;
+
+		for (VkDeviceSize i = 0; i < size; i += 4U, src += 4, dst += 4)
+		{
+		#if defined( Rtt_OPENGLES ) // this parallels the capture logic in Rtt_Display.cpp and Rtt_GPUStream.cpp
+			dst[0] = src[r];
+			dst[1] = src[1];
+			dst[2] = src[b];
+			dst[3] = src[3];
+		#else
+			dst[0] = src[3];
+			dst[1] = src[r];
+			dst[2] = src[1];
+			dst[3] = src[b];
+		#endif
+		}
 	}
 
-	else
-	{
-		ReadAfterCopy( bits, dataBytes, bitmap.Width(), bitmap.Height(), subResourceLayout.rowPitch );
-	}
-
-	vkUnmapMemory( device, imageData.fMemory );
-
-	imageData.Destroy( device, context->GetAllocator() );
-
-	// TODO: do we need to guard the FBO memory?
+	vkUnmapMemory( device, bufferData.GetMemory() );
 
 	PrepareCapture( NULL, VK_NULL_HANDLE );
 }
@@ -840,7 +808,7 @@ VulkanRenderer::MakeSwapchain()
 
 	swapchainCreateInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
 	swapchainCreateInfo.clipped = VK_TRUE;
-	swapchainCreateInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+	swapchainCreateInfo.compositeAlpha = details.fCompositeAlpha;
 	swapchainCreateInfo.imageArrayLayers = 1U;
 	swapchainCreateInfo.imageColorSpace = details.fFormat.colorSpace;
 	swapchainCreateInfo.imageExtent = details.fExtent;
@@ -850,7 +818,7 @@ VulkanRenderer::MakeSwapchain()
 	swapchainCreateInfo.minImageCount = details.fImageCount;
 	swapchainCreateInfo.oldSwapchain = fContext->GetSwapchain();
 	swapchainCreateInfo.presentMode = details.fPresentMode;
-	swapchainCreateInfo.preTransform = details.fTransformFlagBits; // TODO: relevant to portrait, landscape, etc?
+	swapchainCreateInfo.preTransform = details.fTransformFlagBits;
 	swapchainCreateInfo.surface = fContext->GetSurface();
 
 	if (VK_SHARING_MODE_CONCURRENT == swapchainCreateInfo.imageSharingMode)
@@ -886,6 +854,22 @@ VulkanRenderer::BuildUpSwapchain( VkSwapchainKHR swapchain )
 	fSwapchainImages.resize( imageCount );
 
 	vkGetSwapchainImagesKHR( fContext->GetDevice(), swapchain, &imageCount, fSwapchainImages.data() );
+
+	// The presentation engine holds on to a semaphore until the same image comes around again, so
+	// these go with the images rather than with the frames in flight.
+	VkSemaphoreCreateInfo createSemaphoreInfo = {};
+
+	createSemaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+
+	fRenderFinished.resize( imageCount, VK_NULL_HANDLE );
+
+	for (VkSemaphore & semaphore : fRenderFinished)
+	{
+		if (VK_SUCCESS != vkCreateSemaphore( fContext->GetDevice(), &createSemaphoreInfo, fContext->GetAllocator(), &semaphore ))
+		{
+			Rtt_TRACE_SIM(( "ERROR: Failed to create semaphore!" ));
+		}
+	}
 }
 
 void
@@ -893,7 +877,15 @@ VulkanRenderer::TearDownSwapchain()
 {
     auto ci = fContext->GetCommonInfo();
 
+	vkDeviceWaitIdle( ci.device );
 	vkDestroySwapchainKHR( ci.device, fContext->GetSwapchain(), ci.allocator );
+
+	for (VkSemaphore semaphore : fRenderFinished)
+	{
+		vkDestroySemaphore( ci.device, semaphore, ci.allocator );
+	}
+
+	fRenderFinished.clear();
 
 	for (FrameResources & resources : fFrameResources)
 	{
@@ -905,6 +897,49 @@ VulkanRenderer::TearDownSwapchain()
 	Rtt_DELETE( fPrimaryFBO );
 
 	fPrimaryFBO = NULL;
+}
+
+// Shaders are gone after the app released its resources, or stopped using an effect.
+void
+VulkanRenderer::DropUnusedPipelines()
+{
+	std::vector< U32 > & ids = fContext->GetReleasedShadersIDs();
+
+	if (ids.empty())
+	{
+		return;
+	}
+
+	auto ci = fContext->GetCommonInfo();
+
+	std::sort( ids.begin(), ids.end() );
+
+	for (auto iter = fBuiltPipelines.begin(); iter != fBuiltPipelines.end(); )
+	{
+		if (std::binary_search( ids.begin(), ids.end(), iter->first.GetShadersID() ))
+		{
+			VkPipeline pipeline = iter->second;
+
+			if (pipeline == fFirstPipeline)
+			{
+				fFirstPipeline = VK_NULL_HANDLE; // the next one will take its place
+			}
+
+			fContext->Discard( [ci, pipeline]()
+			{
+				vkDestroyPipeline( ci.device, pipeline, ci.allocator );
+			} );
+
+			iter = fBuiltPipelines.erase( iter );
+		}
+
+		else
+		{
+			++iter;
+		}
+	}
+
+	fContext->RecycleShadersIDs();
 }
 
 const size_t kFinalBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA;
@@ -1181,6 +1216,8 @@ VulkanRenderer::ResolvePipeline()
 			}
 
 			fBuiltPipelines[fWorkingKey] = pipeline;
+
+			fContext->DidAddPipeline();
 		}
 
 		else
@@ -1316,6 +1353,12 @@ const size_t kU64Count = kByteCountRoundedUp / 8U;
 VulkanRenderer::PipelineKey::PipelineKey()
 :   fContents( kU64Count, U64{} )
 {
+}
+
+U32
+VulkanRenderer::PipelineKey::GetShadersID() const
+{
+	return U32( reinterpret_cast< const PackedPipeline * >( fContents.data() )->fShaderID );
 }
 
 bool

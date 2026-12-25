@@ -45,12 +45,17 @@ public class CoronaRuntime {
 	 * This constructor was made internal so that only the Corona can make instances of this class.
 	 */
 	CoronaRuntime(android.content.Context context, boolean isCoronaKit, boolean wantsDepthBuffer, boolean wantsStencilBuffer) {
+		this(context, isCoronaKit, wantsDepthBuffer, wantsStencilBuffer, null);
+	}
+
+	/** @param backend Set to "wantVulkan" or "requireVulkan" to not render with OpenGL. Can be null. */
+	CoronaRuntime(android.content.Context context, boolean isCoronaKit, boolean wantsDepthBuffer, boolean wantsStencilBuffer, String backend) {
 		fLuaState = null;
 		fWasDisposed = false;
 		fTaskDispatcher = new CoronaRuntimeTaskDispatcher(this);
 		fBaseDir = "";
 		fIsCoronaKit = isCoronaKit;
-		fGLView = new com.ansca.corona.graphics.opengl.CoronaGLSurfaceView(context, this, isCoronaKit, wantsDepthBuffer, wantsStencilBuffer);
+		fGLView = new com.ansca.corona.graphics.opengl.CoronaGLSurfaceView(context, this, isCoronaKit, wantsDepthBuffer, wantsStencilBuffer, backend);
 
 		// Initialize the native side of the Corona runtime.
 		// Note that this does not load and start the Corona project.

@@ -96,7 +96,7 @@
       <AdditionalIncludeDirectories>$(IntDir);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ResourceCompile>
     <PreBuildEvent>
-      <Command>wmic path Win32_Process where "name like '%%Corona.OutputViewer.exe%%'" call Terminate</Command>
+      <Command>taskkill /F /IM Corona.OutputViewer.exe &gt;nul 2&gt;&amp;1 &amp; exit /b 0</Command>
     </PreBuildEvent>
     <PreBuildEvent>
       <Message>Killing off any running instances to prevent build errors</Message>

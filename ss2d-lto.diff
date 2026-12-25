@@ -1,0 +1,700 @@
+diff --git a/external/lua-5.1.3/CMakeLists.txt b/external/lua-5.1.3/CMakeLists.txt
+index a5f7ad0..dc73c63 100755
+--- a/external/lua-5.1.3/CMakeLists.txt
++++ b/external/lua-5.1.3/CMakeLists.txt
+@@ -50,4 +50,7 @@ if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64
+ 	# NDK version <= 22
+ 	target_link_options(lua PRIVATE "-Wl,-z,common-page-size=16384")
+ endif()
++if(COMMAND solar2d_enable_lto)
++	solar2d_enable_lto(lua)
++endif()
+ target_link_libraries ( lua log dl )
+diff --git a/librtt/Core/Rtt_StringHash.cpp b/librtt/Core/Rtt_StringHash.cpp
+index d041428..d584278 100644
+--- a/librtt/Core/Rtt_StringHash.cpp
++++ b/librtt/Core/Rtt_StringHash.cpp
+@@ -337,7 +337,7 @@ namespace Rtt
+ 	StringHash::StringHash( Rtt_Allocator & allocator, const char ** keys, unsigned int keyCount,
+ 		unsigned int lastKeyCount, unsigned int tableStart, unsigned int hashCharCount,
+ 	    const char * file, unsigned int line
+-		) : fIndices( allocator )
++		) : fIndices( * Rtt_NEW( & allocator, IndexArray<unsigned short>( allocator ) ) )
+ 	{
+ 		fKeyCount = keyCount;
+         fOriginalKeys = keys;
+@@ -400,17 +400,9 @@ namespace Rtt
+ 
+     StringHash::~StringHash()
+     {
+-        if ( fKeys != NULL )
+-        {
+-            for (unsigned int i = 0; i < fKeyCount; i++)
+-            {
+-                free( fKeys[i] );
+-            }
+-            free( fKeys );
+-            
+-            fKeys = NULL;
+-            fKeyCount = 0;
+-        }
++        // All instances are function-level statics, so this only runs when the process exits.
++        // Statics are destroyed in an order we don't control, and finalizers called from the
++        // runtime's destructor can still look up properties. So the tables stay allocated.
+     }
+ 
+ 	int 
+diff --git a/librtt/Core/Rtt_StringHash.h b/librtt/Core/Rtt_StringHash.h
+index 376d934..a324c4d 100644
+--- a/librtt/Core/Rtt_StringHash.h
++++ b/librtt/Core/Rtt_StringHash.h
+@@ -94,7 +94,7 @@ namespace Rtt
+         const char **   fOriginalKeys;
+         char **         fKeys;
+ 
+-		IndexArray<unsigned short>	fIndices;
++		IndexArray<unsigned short>	&fIndices; // never deleted, see ~StringHash()
+ 
+ #ifdef Rtt_DEBUG
+ 		unsigned int	fTryCount;
+diff --git a/platform/android/README.md b/platform/android/README.md
+index 89f0286..16b2fd9 100644
+--- a/platform/android/README.md
++++ b/platform/android/README.md
+@@ -29,3 +29,11 @@ To run a gradle task in Android Studio, do the following:
+ ![Android Studio Screenshot](https://i.imgur.com/ysKdRi9.png)
+ 
+ Alternatively, you can double tab the Ctrl key on keyboard to show the "Run Anything" window, then type `gradle`, followed by space and desired gradle target to achieve same result as in step &#35;3.
++
++## Link-time optimization
++
++Native libraries can be built with ThinLTO. It is off by default:
++
++```bash
++./gradlew -Psolar2dLto=true ...
++```
+diff --git a/platform/android/ndk/CMakeLists.txt b/platform/android/ndk/CMakeLists.txt
+index 6cd4348..bc1685a 100644
+--- a/platform/android/ndk/CMakeLists.txt
++++ b/platform/android/ndk/CMakeLists.txt
+@@ -1,5 +1,7 @@
+ cmake_minimum_required(VERSION 3.13)
+ 
++# Note: -O3 is not what the release library is built with. Gradle uses CMAKE_BUILD_TYPE=RelWithDebInfo,
++# and its "-O2 -g" comes later in the command line.
+ set(COMMON_COMPILER_FLAGS "-Wno-deprecated -O3 -fstrict-aliasing -fvisibility=hidden -ffunction-sections -fdata-sections")
+ 
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILER_FLAGS} -std=c++14")
+@@ -737,4 +739,7 @@ if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64
+ 	# NDK version <= 22
+ 	target_link_options(corona PRIVATE "-Wl,-z,common-page-size=16384")
+ endif()
++if(COMMAND solar2d_enable_lto)
++	solar2d_enable_lto(corona)
++endif()
+ target_link_libraries ( corona lua jnlua5.1 mpg123 OpenAL almixer cpufeatures GLESv2 EGL jnigraphics dl log z OpenSLES )
+diff --git a/platform/android/sdk/CMakeLists.txt b/platform/android/sdk/CMakeLists.txt
+index 8a8ba35..8febebe 100644
+--- a/platform/android/sdk/CMakeLists.txt
++++ b/platform/android/sdk/CMakeLists.txt
+@@ -13,6 +13,15 @@ include(AndroidNdkModules)
+ android_ndk_import_module_cpufeatures()
+ include(CMakeGenLua.cmake)
+ 
++# Link-time optimization of the engine and Lua. Off by default. Enable it with "gradlew -Psolar2dLto=true ..."
++option(SOLAR2D_LTO "Build with link-time optimization" OFF)
++function(solar2d_enable_lto target)
++	if(SOLAR2D_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
++		target_compile_options(${target} PRIVATE -flto=thin)
++		target_link_options(${target} PRIVATE -flto=thin -O2 -fuse-ld=lld -Wl,--gc-sections)
++	endif()
++endfunction()
++
+ add_subdirectory("../ndk" ${CMAKE_CURRENT_BINARY_DIR}/libcorona_build/)
+ 
+ SET(ALSOFT_UTILS OFF CACHE BOOL "")
+diff --git a/platform/android/sdk/build.gradle.kts b/platform/android/sdk/build.gradle.kts
+index c67a228..56f1371 100644
+--- a/platform/android/sdk/build.gradle.kts
++++ b/platform/android/sdk/build.gradle.kts
+@@ -12,6 +12,14 @@ android {
+     defaultConfig {
+         minSdk = 15
+         version = 1
++        // Link-time optimization of the native libraries: gradlew -Psolar2dLto=true ...
++        if (project.findProperty("solar2dLto") == "true") {
++            externalNativeBuild {
++                cmake {
++                    arguments.add("-DSOLAR2D_LTO=ON")
++                }
++            }
++        }
+     }
+     sourceSets["main"].manifest.srcFile(file("AndroidManifest-New.xml"))
+     sourceSets["main"].java.srcDirs(file("src"), file("../../../external/JNLua/src/main"), file("../../../plugins/network/android/src"))
+diff --git a/platform/emscripten/README.md b/platform/emscripten/README.md
+index 35cd54b..d499490 100644
+--- a/platform/emscripten/README.md
++++ b/platform/emscripten/README.md
+@@ -23,6 +23,10 @@ Works on macOS and Linux. Outside of macOS a C compiler for the host is needed t
+ - `-np` skips the engine for apps with C/C++ plugins, for a faster build
+ - `-d` makes debug build
+ 
++Lua is built with link-time optimization, the rest of the engine with `-O2`. LTO for the whole engine makes the download
++about 6% bigger and doesn't make it faster. `SOLAR2D_LTO=0 ./build_template.sh` disables it for Lua too.
++Optimization level is set with `make OPTIMIZE=-O3`.
++
+ ## C/C++ plugins
+ See [plugin/README.md](plugin/README.md)
+ 
+diff --git a/platform/emscripten/gmake/Box2D.make b/platform/emscripten/gmake/Box2D.make
+index 22e9fe9..55e77bf 100644
+--- a/platform/emscripten/gmake/Box2D.make
++++ b/platform/emscripten/gmake/Box2D.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/Box2D
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/Renderer.make b/platform/emscripten/gmake/Renderer.make
+index 4c09f25..9715180 100644
+--- a/platform/emscripten/gmake/Renderer.make
++++ b/platform/emscripten/gmake/Renderer.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../system/include
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/corona.make b/platform/emscripten/gmake/corona.make
+index ee39366..7a57978 100644
+--- a/platform/emscripten/gmake/corona.make
++++ b/platform/emscripten/gmake/corona.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -58,7 +62,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../../../external/lua-5.1.3/src -I..
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -L../../../Build/gmake/bin/Release -Wl,-x
+diff --git a/platform/emscripten/gmake/engine_exports.py b/platform/emscripten/gmake/engine_exports.py
+index 40efffb..417bffb 100755
+--- a/platform/emscripten/gmake/engine_exports.py
++++ b/platform/emscripten/gmake/engine_exports.py
+@@ -28,10 +28,10 @@ def write_exports(libs_dir, output):
+         for line in f:
+             names.update(line.split('#')[0].split())
+ 
+-    # Everything public in Lua and Corona C API
++    # Everything public in Lua and Corona C API. Addresses are dashes in a library built with -flto.
+     libs = [os.path.join(libs_dir, name) for name in ('liblua.a', 'librtt.a')]
+     text = subprocess.check_output([shutil.which('emnm'), '--defined-only'] + libs, stderr=subprocess.DEVNULL).decode()
+-    api = set(re.findall(r'^[0-9a-f]+ T ((?:lua_|luaL_|Corona)\w+)$', text, re.MULTILINE))
++    api = set(re.findall(r'^[0-9a-f-]+ T ((?:lua_|luaL_|Corona)\w+)$', text, re.MULTILINE))
+     if 'lua_pushstring' not in api or 'CoronaLuaNewRef' not in api:
+         sys.exit('ERROR: failed to read Lua and Corona API from ' + libs_dir)
+     names.update(api)
+diff --git a/platform/emscripten/gmake/jpeg.make b/platform/emscripten/gmake/jpeg.make
+index dc226f5..dde6c35 100644
+--- a/platform/emscripten/gmake/jpeg.make
++++ b/platform/emscripten/gmake/jpeg.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/jpeg-5.1.3/src
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/lfs.make b/platform/emscripten/gmake/lfs.make
+index e9a7768..5fe8656 100644
+--- a/platform/emscripten/gmake/lfs.make
++++ b/platform/emscripten/gmake/lfs.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/luafilesystem/src -I../../../external/lua-5.1.3/src
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/lpeg.make b/platform/emscripten/gmake/lpeg.make
+index 6c555a0..ee9c2eb 100644
+--- a/platform/emscripten/gmake/lpeg.make
++++ b/platform/emscripten/gmake/lpeg.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/lpeg -I../../../external/lua-5.1.3/src
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/lua.make b/platform/emscripten/gmake/lua.make
+index e9dd9f7..111b1dc 100644
+--- a/platform/emscripten/gmake/lua.make
++++ b/platform/emscripten/gmake/lua.make
+@@ -7,6 +7,16 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++# Lua alone gains from link-time optimization. For the rest of the engine it only makes the download bigger.
++# SOLAR2D_LTO=0 disables it.
++ifndef OPTIMIZE
++  ifeq ($(SOLAR2D_LTO),0)
++    OPTIMIZE=-O2
++  else
++    OPTIMIZE=-O2 -flto
++  endif
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +65,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/lua-5.1.3/src
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/png.make b/platform/emscripten/gmake/png.make
+index 22dea38..e62ee6c 100644
+--- a/platform/emscripten/gmake/png.make
++++ b/platform/emscripten/gmake/png.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/libpng1243b01 -I../../../external/zlib123
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/ratatouille.make b/platform/emscripten/gmake/ratatouille.make
+index 4e526f3..2d57f16 100644
+--- a/platform/emscripten/gmake/ratatouille.make
++++ b/platform/emscripten/gmake/ratatouille.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../../../librtt/Core -I../../../external/lua-5.1.3/src -I.. -I../../../external/libpng1243b01 -I../../../external/zlib123 -I../../../external/libjpeg -I../../shared
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/rtt.make b/platform/emscripten/gmake/rtt.make
+index 82d24aa..c5c7ad7 100644
+--- a/platform/emscripten/gmake/rtt.make
++++ b/platform/emscripten/gmake/rtt.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../ -I../../../librtt -I../../../librtt/Corona -I../../../external/b2Separator-cpp -I../../../external/Box2D -I../../../external/fft -I../../../external/lua-5.1.3/src -I../../../external/luasocket/src -I../../../external/smoothpolygon -I../system/include
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/socket.make b/platform/emscripten/gmake/socket.make
+index 9991a29..c73e190 100644
+--- a/platform/emscripten/gmake/socket.make
++++ b/platform/emscripten/gmake/socket.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/luasocket/src -I../../../external/lua-5.1.3/src -I../../../librtt/Corona
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/gmake/z.make b/platform/emscripten/gmake/z.make
+index 18b61e0..05ae89a 100644
+--- a/platform/emscripten/gmake/z.make
++++ b/platform/emscripten/gmake/z.make
+@@ -7,6 +7,10 @@ ifndef OBJROOT
+   OBJROOT=obj
+ endif
+ 
++ifndef OPTIMIZE
++  OPTIMIZE=-O2
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -55,7 +59,7 @@ ifeq ($(config),Release)
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/zlib123
+   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
+-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
++  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x
+diff --git a/platform/emscripten/plugin/engine-symbols.txt b/platform/emscripten/plugin/engine-symbols.txt
+index 95bf20a..6d22624 100644
+--- a/platform/emscripten/plugin/engine-symbols.txt
++++ b/platform/emscripten/plugin/engine-symbols.txt
+@@ -1190,8 +1190,6 @@ luaL_register
+ luaL_typerror
+ luaL_unref
+ luaL_where
+-luaU_undump
+-luaY_parser
+ lua_atpanic
+ lua_call
+ lua_checkstack
+@@ -1276,16 +1274,8 @@ lua_type
+ lua_typename
+ lua_xmove
+ lua_yield
+-luaopen_base
+ luaopen_coronabaselib
+-luaopen_debug
+-luaopen_io
+ luaopen_lpeg
+-luaopen_math
+-luaopen_os
+-luaopen_package
+-luaopen_string
+-luaopen_table
+ main
+ malloc
+ mblen
+diff --git a/platform/linux/CMakeList.txt b/platform/linux/CMakeList.txt
+index 1aa7f11..81da0d3 100644
+--- a/platform/linux/CMakeList.txt
++++ b/platform/linux/CMakeList.txt
+@@ -58,13 +58,17 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILER_FLAGS} -no-pie -std=c+
+ set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   ${COMMON_COMPILER_FLAGS} -no-pie")
+ 
+ # Link-time optimization: slower to link, but lets the many small functions in the
+-# renderer be inlined across files. Enable with -DSOLAR2D_LTO=ON.
+-option(SOLAR2D_LTO "Build with link-time optimization" OFF)
+-if (SOLAR2D_LTO)
++# renderer be inlined across files. Not used in debug builds. Disable with -DSOLAR2D_LTO=OFF.
++option(SOLAR2D_LTO "Build with link-time optimization" ON)
++if (SOLAR2D_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+ 	cmake_policy(SET CMP0069 NEW)
+ 	include(CheckIPOSupported)
+-	check_ipo_supported()
+-	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
++	check_ipo_supported(RESULT SOLAR2D_LTO_SUPPORTED OUTPUT SOLAR2D_LTO_OUTPUT)
++	if (SOLAR2D_LTO_SUPPORTED)
++		set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
++	else()
++		message(WARNING "Link-time optimization is not supported by this compiler: ${SOLAR2D_LTO_OUTPUT}")
++	endif()
+ endif()
+ 
+ include_directories (
+@@ -1046,8 +1050,8 @@ target_link_libraries(Solar2D	dl GL z pthread openal freetype png jpeg crypto cu
+ target_link_libraries(Solar2DSimulator	dl GL z pthread openal freetype png jpeg crypto curl SDL2 ${LIBCEF})
+ 
+ # Enabling functions loaded from dlopen call a function from the Solar2DSimulator
+-target_link_options(Solar2D BEFORE PUBLIC -export-dynamic)
+-target_link_options(Solar2DSimulator BEFORE PUBLIC -export-dynamic)
++target_link_options(Solar2D BEFORE PUBLIC -rdynamic)
++target_link_options(Solar2DSimulator BEFORE PUBLIC -rdynamic)
+ 
+ target_link_libraries(Solar2DBuilder dl GL z pthread openal freetype png jpeg crypto curl SDL2)
+ 
+diff --git a/platform/mac/ratatouille.xcodeproj/project.pbxproj b/platform/mac/ratatouille.xcodeproj/project.pbxproj
+index b22cd7b..d74b84a 100644
+--- a/platform/mac/ratatouille.xcodeproj/project.pbxproj
++++ b/platform/mac/ratatouille.xcodeproj/project.pbxproj
+@@ -8491,6 +8491,7 @@
+ 				GCC_INLINES_ARE_PRIVATE_EXTERN = YES;
+ 				GCC_MODEL_TUNING = G5;
+ 				GCC_NO_COMMON_BLOCKS = YES;
++				GCC_OPTIMIZATION_LEVEL = 2;
+ 				GCC_PREPROCESSOR_DEFINITIONS = (
+ 					Rtt_MAC_ENV,
+ 					Rtt_LUA_COMPILER,
+@@ -9096,6 +9097,7 @@
+ 				GCC_INLINES_ARE_PRIVATE_EXTERN = YES;
+ 				GCC_MODEL_TUNING = G5;
+ 				GCC_NO_COMMON_BLOCKS = YES;
++				GCC_OPTIMIZATION_LEVEL = 2;
+ 				GCC_PREPROCESSOR_DEFINITIONS = (
+ 					Rtt_MAC_ENV,
+ 					Rtt_LUA_COMPILER,
+diff --git a/platform/windows/Build.Lto.Comparison.bat b/platform/windows/Build.Lto.Comparison.bat
+new file mode 100644
+index 0000000..fb91712
+--- /dev/null
++++ b/platform/windows/Build.Lto.Comparison.bat
+@@ -0,0 +1,40 @@
++@echo off
++rem Builds the release app template and its engine DLL twice, without and with link-time code generation,
++rem and puts the results into LtoComparison\off and LtoComparison\on.
++setlocal
++cd /d "%~dp0"
++
++set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
++if not exist "%VSWHERE%" (
++   echo ERROR: Visual Studio is not found.
++   exit /b 1
++)
++set "MSBUILD="
++for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe`) do set "MSBUILD=%%i"
++if not defined MSBUILD (
++   echo ERROR: MSBuild is not found.
++   exit /b 1
++)
++
++if not exist LtoComparison mkdir LtoComparison
++echo *> LtoComparison\.gitignore
++
++call :build false off || exit /b 1
++call :build true on || exit /b 1
++
++echo.
++echo Size of the engine:
++for %%i in (off on) do for %%f in ("LtoComparison\%%i\CoronaLabs.Corona.Native.dll") do echo    %%i: %%~zf bytes
++exit /b 0
++
++:build
++echo Building with link-time code generation %2...
++set "Solar2DLto=%1"
++"%MSBUILD%" Corona.Shell.sln /t:Rebuild /m /nologo /v:minimal /p:Configuration=Release /p:Platform=Win32
++if errorlevel 1 (
++   echo ERROR: build failed.
++   exit /b 1
++)
++if not exist "LtoComparison\%2" mkdir "LtoComparison\%2"
++copy /y "Corona.Native.Library.Win32\Release.App\Win32\Corona.Native.Library.Win32\CoronaLabs.Corona.Native.dll" "LtoComparison\%2" >nul || exit /b 1
++exit /b 0
+diff --git a/platform/windows/Corona.Native.Library.Win32/Corona.Native.Library.Win32.vcxproj b/platform/windows/Corona.Native.Library.Win32/Corona.Native.Library.Win32.vcxproj
+index 75a6bea..47ec94f 100644
+--- a/platform/windows/Corona.Native.Library.Win32/Corona.Native.Library.Win32.vcxproj
++++ b/platform/windows/Corona.Native.Library.Win32/Corona.Native.Library.Win32.vcxproj
+@@ -26,6 +26,7 @@
+     <ProjectGuid>{F9419803-1375-4F35-B198-272C89CCA8F9}</ProjectGuid>
+     <Keyword>Win32Proj</Keyword>
+     <RootNamespace>CoronaNativeLibraryWin32</RootNamespace>
++    <PreferredToolArchitecture Condition="'$(Solar2DLto)' == 'true'">x64</PreferredToolArchitecture>
+     <WindowsTargetPlatformVersion>10.0.19041.0</WindowsTargetPlatformVersion>
+   </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+diff --git a/platform/windows/Corona.Rtt.Library/Corona.Rtt.Library.Win32.vcxproj b/platform/windows/Corona.Rtt.Library/Corona.Rtt.Library.Win32.vcxproj
+index 096cb9a..3ea3cda 100644
+--- a/platform/windows/Corona.Rtt.Library/Corona.Rtt.Library.Win32.vcxproj
++++ b/platform/windows/Corona.Rtt.Library/Corona.Rtt.Library.Win32.vcxproj
+@@ -835,6 +835,11 @@
+     <ProjectGuid>{E72E2B71-DE9D-4EB2-BF3F-36678B7096AE}</ProjectGuid>
+     <Keyword>Win32Proj</Keyword>
+     <RootNamespace>CoronaRttLibraryWin32</RootNamespace>
++    <!-- Link-time code generation for the engine. Off by default. To enable it, set environment variable Solar2DLto=true
++         or run msbuild with /p:Solar2DLto=true. All the other release libraries are already compiled this way. -->
++    <Solar2DLto Condition="'$(Solar2DLto)' != 'true'">false</Solar2DLto>
++    <!-- Linking the whole engine at once can run out of memory in the 32 bit linker -->
++    <PreferredToolArchitecture Condition="'$(Solar2DLto)' == 'true'">x64</PreferredToolArchitecture>
+     <WindowsTargetPlatformVersion>10.0.19041.0</WindowsTargetPlatformVersion>
+   </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+@@ -995,7 +1000,7 @@ if NOT EXIST %LIBRARY% (
+       <FunctionLevelLinking>true</FunctionLevelLinking>
+       <IntrinsicFunctions>true</IntrinsicFunctions>
+       <MultiProcessorCompilation>true</MultiProcessorCompilation>
+-      <WholeProgramOptimization>false</WholeProgramOptimization>
++      <WholeProgramOptimization>$(Solar2DLto)</WholeProgramOptimization>
+       <AdditionalIncludeDirectories>..\..\..\external\vulkan\Include;..\..\..\external\b2Separator-cpp;..\..\..\external\fft;..\..\..\external\LuaHashMap;..\..\..\external\smoothpolygon;..\..\..\plugins\shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+       <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;WIN32;_WINDOWS;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+     </ClCompile>
+@@ -1045,7 +1050,7 @@ if NOT EXIST %LIBRARY% (
+       <Optimization>MaxSpeed</Optimization>
+       <FunctionLevelLinking>true</FunctionLevelLinking>
+       <IntrinsicFunctions>true</IntrinsicFunctions>
+-      <WholeProgramOptimization>false</WholeProgramOptimization>
++      <WholeProgramOptimization>$(Solar2DLto)</WholeProgramOptimization>
+       <AdditionalIncludeDirectories>..\..\..\external\vulkan\Include;..\..\..\external\b2Separator-cpp;..\..\..\external\fft;..\..\..\external\LuaHashMap;..\..\..\external\smoothpolygon;..\..\..\plugins\shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+       <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;WIN32;_WINDOWS;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+     </ClCompile>
+diff --git a/platform/windows/LPeg.Library/LPeg.Library.Win32.vcxproj b/platform/windows/LPeg.Library/LPeg.Library.Win32.vcxproj
+index 2f1de24..bc5ed5e 100644
+--- a/platform/windows/LPeg.Library/LPeg.Library.Win32.vcxproj
++++ b/platform/windows/LPeg.Library/LPeg.Library.Win32.vcxproj
+@@ -81,6 +81,8 @@
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+     <ClCompile>
++      <Optimization>MaxSpeed</Optimization>
++      <IntrinsicFunctions>true</IntrinsicFunctions>
+       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+@@ -92,6 +94,8 @@
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='PreRelease|Win32'">
+     <ClCompile>
++      <Optimization>MaxSpeed</Optimization>
++      <IntrinsicFunctions>true</IntrinsicFunctions>
+       <AdditionalIncludeDirectories>%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <RuntimeLibrary>MultiThreadedDLL</RuntimeLibrary>
+diff --git a/platform/windows/Lua.Library/Lua.Library.Win32.vcxproj b/platform/windows/Lua.Library/Lua.Library.Win32.vcxproj
+index ad80ec2..057658d 100644
+--- a/platform/windows/Lua.Library/Lua.Library.Win32.vcxproj
++++ b/platform/windows/Lua.Library/Lua.Library.Win32.vcxproj
+@@ -86,6 +86,8 @@
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
+     <ClCompile>
++      <Optimization>MaxSpeed</Optimization>
++      <IntrinsicFunctions>true</IntrinsicFunctions>
+       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <PrecompiledHeader />
+       <WarningLevel>Level3</WarningLevel>
+@@ -96,6 +98,8 @@
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='PreRelease|Win32'">
+     <ClCompile>
++      <Optimization>MaxSpeed</Optimization>
++      <IntrinsicFunctions>true</IntrinsicFunctions>
+       <PreprocessorDefinitions>%(PreprocessorDefinitions)</PreprocessorDefinitions>
+       <PrecompiledHeader>
+       </PrecompiledHeader>
+diff --git a/platform/windows/README.md b/platform/windows/README.md
+index b665a95..92db947 100644
+--- a/platform/windows/README.md
++++ b/platform/windows/README.md
+@@ -18,3 +18,11 @@ You must install the following before building Corona Labs' Win32 software.
+   - Outputs to:
+ 
+         .\platform\windows\bin\Corona
++
++## Link-time code generation
++
++The engine library can be built with link-time code generation. It is off by default. To enable it, set environment
++variable `Solar2DLto=true` before starting Visual Studio or MSBuild, then rebuild.
++
++`Build.Lto.Comparison.bat` builds the engine DLL for apps both ways and puts them into `LtoComparison\off` and
++`LtoComparison\on`.

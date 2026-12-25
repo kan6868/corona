@@ -1,0 +1,688 @@
+diff --git a/librtt/Core/Rtt_StringHash.h b/librtt/Core/Rtt_StringHash.h
+index a2e0ee0..376d934 100644
+--- a/librtt/Core/Rtt_StringHash.h
++++ b/librtt/Core/Rtt_StringHash.h
+@@ -34,7 +34,7 @@ namespace Rtt
+ 			}
+ 			~IndexArray()
+ 			{
+-				Rtt_DELETE( fElements );
++				Rtt_FREE( fElements ); // allocated by Rtt_MALLOC
+ 			}
+ 
+ 			unsigned int Length() const
+diff --git a/librtt/Corona/CoronaObjects.cpp b/librtt/Corona/CoronaObjects.cpp
+index 7c86472..89a90ca 100644
+--- a/librtt/Corona/CoronaObjects.cpp
++++ b/librtt/Corona/CoronaObjects.cpp
+@@ -727,6 +727,9 @@ struct CoronaObjectsInterface : public Base {
+         return result;
+     }
+ 
++    // Plugins expect their hooks to be called every frame
++    virtual bool CanBeQuiescent() const { return false; }
++
+     virtual void DidMoveOffscreen()
+     {
+         OBJECT_HANDLE_SCOPE();
+diff --git a/librtt/Display/Rtt_DisplayObject.cpp b/librtt/Display/Rtt_DisplayObject.cpp
+index 1dd4cc8..964c0ff 100644
+--- a/librtt/Display/Rtt_DisplayObject.cpp
++++ b/librtt/Display/Rtt_DisplayObject.cpp
+@@ -38,6 +38,10 @@
+ 
+ #include "Rtt_Profiling.h"
+ 
++#include <set>
++#include <string>
++#include <string.h>
++
+ // ----------------------------------------------------------------------------
+ 
+ namespace Rtt
+@@ -246,8 +250,10 @@ DisplayObject::DisplayObject()
+     fAlpha( 0xFF ),
+     fAlphaCumulative( fAlpha ),
+     fObjectDesc("DisplayObject"),
+-    fWhereDefined(NULL),
+-    fWhereChanged(NULL)
++    fWhereDefined(),
++    fWhereChanged(),
++    fIsQuiescent( 0 ),
++    fIndexHint( 0 )
+ {
+ }
+ 
+@@ -283,8 +289,55 @@ DisplayObject::~DisplayObject()
+         ReleaseProxy();
+     }
+ 
+-    free((void *)fWhereDefined);
+-    free((void *)fWhereChanged);
++}
++
++// ----------------------------------------------------------------------------
++
++// Returns a permanent copy of the given name. There are only as many of these as
++// there are Lua source files, so they are kept for the life of the process.
++static const char*
++InternSourceName( const char *name )
++{
++    static std::set< std::string > sNames;
++    static const char *sLast = NULL; // consecutive changes tend to come from the same file
++
++    if ( ! sLast || 0 != strcmp( sLast, name ) )
++    {
++        sLast = sNames.insert( name ).first->c_str();
++    }
++
++    return sLast;
++}
++
++void
++DisplayObject::SourceLocation::Record( lua_State *L )
++{
++    lua_Debug ar;
++
++    // Same rules as luaL_where( L, 1 ): there is only a location when the caller
++    // is a Lua function that still has its line info. This is not so for stripped
++    // (release) code, and in that case the previous location is left as is.
++    if ( lua_getstack( L, 1, & ar )
++         && lua_getinfo( L, "l", & ar )
++         && ar.currentline > 0
++         && lua_getinfo( L, "S", & ar ) )
++    {
++        source = InternSourceName( ar.short_src );
++        line = ar.currentline;
++    }
++}
++
++void
++DisplayObject::SourceLocation::Push( lua_State *L ) const
++{
++    if ( source )
++    {
++        lua_pushfstring( L, "%s:%d: ", source, line );
++    }
++    else
++    {
++        lua_pushnil( L );
++    }
+ }
+ 
+ void
+@@ -651,22 +704,8 @@ DisplayObject::InitProxy( lua_State *L )
+     }
+ 
+     // This is called for all display objects so take the opportunity to record where definition occurred
+-    // (this is a noop on non-debug builds because lua_where returns an empty string)
+-    luaL_where(L, 1);
+-    const char *where = lua_tostring( L, -1 );
+-
+-    if (where[0] != 0)
+-    {
+-        if (fWhereDefined != NULL)
+-        {
+-            free((void *) fWhereDefined);
+-        }
+-
+-        // If this fails, the pointer will be NULL and that's handled gracefully
+-        fWhereDefined = strdup(where);
+-    }
+-
+-    lua_pop(L, 1);
++    // (this does nothing when the Lua code has been stripped of its line info)
++    fWhereDefined.Record( L );
+ }
+ 
+ LuaProxy*
+@@ -1147,6 +1186,7 @@ DisplayObject::Invalidate( DirtyFlags flags )
+     }
+ 
+     fDirtyFlags |= flags;
++    ClearQuiescent();
+ 
+     if ( flags & ( kGeometryFlag | kTransformFlag | kStageBoundsFlag ) )
+     {
+@@ -1182,6 +1222,22 @@ DisplayObject::SetDirty( RenderFlag mask )
+     if ( kMaskFlag != mask || NULL != fMask )
+     {
+         fDirtyFlags |= mask;
++        ClearQuiescent();
++    }
++}
++
++void
++DisplayObject::ClearQuiescent()
++{
++    fIsQuiescent = 0;
++
++    // A visible group that is not quiescent never has quiescent ancestors,
++    // so the walk can stop at the first one that is already cleared.
++    for ( DisplayObject *ancestor = GetParent();
++          ancestor && ancestor->fIsQuiescent;
++          ancestor = ancestor->GetParent() )
++    {
++        ancestor->fIsQuiescent = 0;
+     }
+ }
+ 
+@@ -1830,6 +1886,13 @@ DisplayObject::SetProperty( U32 mask, bool value )
+ {
+     const Properties p = fProperties;
+     fProperties = ( value ? p | mask : p & ~mask );
++
++    // These decide whether an object gets visited or culled at all
++    const U32 kTraversalMask = kIsVisible | kIsHitTestable | kSkipsCull | kIsRenderedOffscreen;
++    if ( ( p ^ fProperties ) & kTraversalMask )
++    {
++        ClearQuiescent();
++    }
+ }
+ 
+ #ifdef Rtt_PHYSICS
+diff --git a/librtt/Display/Rtt_DisplayObject.h b/librtt/Display/Rtt_DisplayObject.h
+index 24bbc67..4303482 100644
+--- a/librtt/Display/Rtt_DisplayObject.h
++++ b/librtt/Display/Rtt_DisplayObject.h
+@@ -138,6 +138,20 @@ class DisplayObject : public MDrawable, public MLuaProxyable
+ 
+         typedef U8 ListenerSet;
+ 
++        // Source location recorded for the "_defined" / "_lastChange" properties.
++        // Recording must stay cheap, since it happens on every property write, so
++        // the readable "file:line: " string is only built when it is asked for.
++        struct SourceLocation
++        {
++            SourceLocation() : source( NULL ), line( 0 ) {}
++
++            void Record( lua_State *L );
++            void Push( lua_State *L ) const; // pushes nil if nothing was recorded
++
++            const char *source; // interned; never freed
++            int line;
++        };
++
+         static ListenerMask MaskForString( const char *name );
+ 
+     public:
+@@ -299,6 +313,23 @@ class DisplayObject : public MDrawable, public MLuaProxyable
+         // Reblits display list to screen
+         void InvalidateDisplay();
+ 
++    public:
++        // A group is "quiescent" once everything below it has been transformed,
++        // culled, and prepared, and nothing has changed since. UpdateTransform()
++        // and Prepare() can then leave out the entire subtree.
++        //
++        // Classes that do work in those methods even when no dirty flag is set
++        // (e.g. emitters, native objects, plugin-made objects) must return false,
++        // which is the default. Their ancestors are then always traversed.
++        virtual bool CanBeQuiescent() const { return false; }
++
++        // Called whenever something that affects UpdateTransform() or Prepare()
++        // changes. Makes the receiver's ancestors visit it again.
++        void ClearQuiescent();
++
++    protected:
++        bool IsQuiescent() const { return 0 != fIsQuiescent; }
++
+     protected:
+         static void CalculateMaskMatrix( Matrix& dstToMask, const Matrix& srcToDst, const BitmapMask& mask );
+         static void UpdateMaskUniform( Uniform& maskUniform, const Matrix& srcToDst, const BitmapMask& mask );
+@@ -470,8 +501,8 @@ class DisplayObject : public MDrawable, public MLuaProxyable
+         mutable DisplayObjectExtensions *fExtensions;
+         const void *fFocusId;
+         const char *fObjectDesc;
+-        const char *fWhereDefined;
+-        const char *fWhereChanged;
++        SourceLocation fWhereDefined;
++        SourceLocation fWhereChanged;
+ 
+     private:
+         BitmapMask *fMask;
+@@ -485,7 +516,8 @@ class DisplayObject : public MDrawable, public MLuaProxyable
+         U8 fAlpha;
+         U8 fAlphaCumulative;
+         ListenerSet fListenerSet;
+-        U8 fUnused; // Alignment
++        U8 fIsQuiescent; // Groups only, cf. CanBeQuiescent()
++        mutable S32 fIndexHint; // Last known index in parent, cf. GroupObject::Find()
+ 
+         friend class DisplayObjectDrawGuard;
+         friend class GroupObject; // Access to CullOffscreen
+diff --git a/librtt/Display/Rtt_GroupObject.cpp b/librtt/Display/Rtt_GroupObject.cpp
+index 91924e5..731ab01 100644
+--- a/librtt/Display/Rtt_GroupObject.cpp
++++ b/librtt/Display/Rtt_GroupObject.cpp
+@@ -85,6 +85,7 @@ GroupObject::ReleaseChildrenLuaReferences( lua_State *L )
+ GroupObject::GroupObject( Rtt_Allocator* pAllocator, StageObject* canvas )
+ :    Super(),
+     fStage( canvas ),
++    fChildContext(),
+     fChildren( pAllocator )
+ {
+     SetObjectDesc("GroupObject"); // for introspection
+@@ -102,6 +103,126 @@ GroupObject::AsGroupObject() const
+     return this;
+ }
+ 
++GroupObject::ChildContext::ChildContext()
++:    stage( NULL ),
++    screenBounds(),
++    sx( Rtt_REAL_0 ),
++    sy( Rtt_REAL_0 ),
++    xOffset( Rtt_REAL_0 ),
++    yOffset( Rtt_REAL_0 ),
++    alpha( 0 )
++{
++}
++
++void
++GroupObject::ChildContext::Update( StageObject *newStage, U8 newAlpha, Rect& rScreenBounds )
++{
++    stage = newStage;
++    alpha = newAlpha;
++
++    if ( newStage )
++    {
++        const Display& display = newStage->GetDisplay();
++        const Rect *snapshotBounds = newStage->GetSnapshotBounds();
++        rScreenBounds = ( snapshotBounds
++            ? (* snapshotBounds)
++            : display.GetScreenContentBounds() );
++
++        // Text depends on these
++        sx = display.GetSx();
++        sy = display.GetSy();
++        xOffset = display.GetXOriginOffset();
++        yOffset = display.GetYOriginOffset();
++    }
++
++    screenBounds = rScreenBounds;
++}
++
++bool
++GroupObject::ChildContext::operator==( const ChildContext& rhs ) const
++{
++    return stage == rhs.stage
++        && alpha == rhs.alpha
++        && screenBounds.xMin == rhs.screenBounds.xMin
++        && screenBounds.yMin == rhs.screenBounds.yMin
++        && screenBounds.xMax == rhs.screenBounds.xMax
++        && screenBounds.yMax == rhs.screenBounds.yMax
++        && sx == rhs.sx
++        && sy == rhs.sy
++        && xOffset == rhs.xOffset
++        && yOffset == rhs.yOffset;
++}
++
++// Whether there would be nothing to do if the child were visited again right now
++bool
++GroupObject::IsChildQuiescent( const DisplayObject& child )
++{
++    if ( ! child.CanBeQuiescent() )
++    {
++        return false;
++    }
++
++    // Neither UpdateTransform() nor Prepare() do anything for a hidden object.
++    // Becoming visible clears the flag, cf. DisplayObject::SetProperty().
++    if ( ! child.ShouldHitTest() )
++    {
++        return true;
++    }
++
++    if ( ! child.IsValid( kTransformFlag ) )
++    {
++        return false;
++    }
++
++    if ( child.AsGroupObject() )
++    {
++        return child.fIsQuiescent;
++    }
++
++    return child.IsOffScreen() || ! child.IsDirty();
++}
++
++#ifdef Rtt_CHECK_QUIESCENT
++// Debugging aid: verifies that the subtree which is about to be skipped has
++// indeed nothing left to do.
++void
++GroupObject::CheckQuiescent( const Rect& screenBounds ) const
++{
++    for ( S32 i = 0, iMax = fChildren.Length(); i < iMax; i++ )
++    {
++        const DisplayObject& child = * fChildren[i];
++        const char *problem = NULL;
++
++        if ( ! IsChildQuiescent( child ) ) { problem = "not quiescent"; }
++        else if ( child.ShouldHitTest() )
++        {
++            U8 alpha = child.Alpha();
++            if ( AlphaCumulative() < 0xFF ) { alpha = (((U16)alpha) * AlphaCumulative()) >> 8; }
++
++            Matrix m( GetSrcToDstMatrix() );
++            m.Concat( child.GetMatrix() );
++            const_cast< DisplayObject& >( child ).DidUpdateTransform( m );
++
++            if ( alpha != child.AlphaCumulative() ) { problem = "alpha"; }
++            // An 'anchorChildren' group's own matrix follows from the bounds of its children,
++            // but changes to those have never marked the group's transform as out of date. The
++            // same goes for when that property is unset, so groups can still be reported then.
++            else if ( ! IsRenderedOffScreen() && ! child.IsAnchorChildren()
++                      && ( m.Tx() != child.GetSrcToDstMatrix().Tx()
++                           || m.Ty() != child.GetSrcToDstMatrix().Ty() ) ) { problem = "transform"; }
++            else if ( ! child.SkipsCull() && child.CanCull() && child.IsNotHidden() && screenBounds.NotEmpty()
++                      && child.IsOffScreen() == screenBounds.Intersects( child.StageBounds() ) ) { problem = "culling"; }
++            else if ( child.AsGroupObject() ) { child.AsGroupObject()->CheckQuiescent( screenBounds ); }
++        }
++
++        if ( problem )
++        {
++            Rtt_LogException( "QUIESCENT FAILURE: %s (%s, child %d)\n", problem, child.GetObjectDesc(), (int)i );
++        }
++    }
++}
++#endif
++
+ bool
+ GroupObject::UpdateTransform( const Matrix& parentToDstSpace )
+ {
+@@ -119,16 +240,28 @@ GroupObject::UpdateTransform( const Matrix& parentToDstSpace )
+         SetStage( stage );
+ 
+         // Get cull bounds
+-        if ( stage )
++        ChildContext context;
+         {
+ 			SUMMED_TIMING( gcb, "Group: Get Cull Bounds" );
+ 
+-            const Rect *snapshotBounds = stage->GetSnapshotBounds();
+-            screenBounds = ( snapshotBounds
+-                ? (* snapshotBounds)
+-                : stage->GetDisplay().GetScreenContentBounds() );
++            context.Update( stage, AlphaCumulative(), screenBounds );
++        }
++
++        if ( IsQuiescent() )
++        {
++            if ( ! shouldUpdate && context == fChildContext )
++            {
++#ifdef Rtt_CHECK_QUIESCENT
++                CheckQuiescent( screenBounds );
++#endif
++                return false;
++            }
++
++            ClearQuiescent();
+         }
+ 
++        fChildContext = context;
++
+         const Matrix& xform = GetSrcToDstMatrix();
+ 
+         U8 alphaCumulativeFromAncestors = AlphaCumulative();
+@@ -180,6 +313,22 @@ GroupObject::Prepare( const Display& display )
+     {
+ 		SUMMED_TIMING( gp, "Group: post-Super::Prepare" );
+ 
++        // UpdateTransform() has already checked that this still holds
++        if ( IsQuiescent() )
++        {
++            SetValid();
++            return;
++        }
++
++        // Assume so until proven otherwise. If anything gets invalidated from here
++        // on, e.g. as a side effect of preparing a child, this is cleared again.
++        // Define Rtt_DISABLE_QUIESCENT to always traverse everything, e.g. to rule this
++        // out when tracking down a rendering issue.
++#ifndef Rtt_DISABLE_QUIESCENT
++        fIsQuiescent = 1;
++#endif
++        bool isQuiescent = true;
++
+         // A child's build can be invalidated, so always traverse children
+ 
+         // Propagate certain flags to children
+@@ -205,9 +354,16 @@ GroupObject::Prepare( const Display& display )
+ 
+                 child->Prepare( display );
+             }
++
++            isQuiescent = isQuiescent && IsChildQuiescent( * child );
+         }
+ 
+         SetValid();
++
++        if ( ! isQuiescent )
++        {
++            ClearQuiescent();
++        }
+     }
+ }
+ 
+@@ -366,6 +522,7 @@ GroupObject::Insert( S32 index, DisplayObject* newChild, bool resetTransform )
+ 
+             newChild->SetParent( this );
+             fChildren.Insert( index, newChild );
++            newChild->fIndexHint = index;
+ 
+             // ++TransactionId();
+             DidInsert( true );
+@@ -427,14 +584,31 @@ GroupObject::Find( const DisplayObject& child ) const
+ {
+ 	SUMMED_TIMING( fc, "Group: Find child" );
+ 
+-    S32 i = 0, iMax = fChildren.Length();
+-    for ( ;
+-          i < iMax && ( & child != fChildren[i] );
+-          i++ )
++    // Most lookups are for the first or last child, or for one that is still close
++    // to where it was found or inserted before. So, look there first, then search
++    // outward from the latter. This visits every child at most once more than a
++    // linear search would.
++    const S32 length = fChildren.Length();
++    S32 result = -1;
++
++    if ( length > 0 )
+     {
++        if ( & child == fChildren[length - 1] ) { result = length - 1; }
++        else if ( & child == fChildren[0] ) { result = 0; }
++        else
++        {
++            const S32 hint = Min( Max( child.fIndexHint, (S32)0 ), length - 1 );
++            for ( S32 lo = hint, hi = hint + 1; result < 0 && ( lo >= 0 || hi < length ); --lo, ++hi )
++            {
++                if ( lo >= 0 && & child == fChildren[lo] ) { result = lo; }
++                else if ( hi < length && & child == fChildren[hi] ) { result = hi; }
++            }
++        }
++
++        if ( result >= 0 ) { child.fIndexHint = result; }
+     }
+ 
+-    return ( i < iMax ? i : -1 );
++    return result;
+ }
+ 
+ // ----------------------------------------------------------------------------
+diff --git a/librtt/Display/Rtt_GroupObject.h b/librtt/Display/Rtt_GroupObject.h
+index ed51cfc..8cb38e3 100644
+--- a/librtt/Display/Rtt_GroupObject.h
++++ b/librtt/Display/Rtt_GroupObject.h
+@@ -52,6 +52,7 @@ class GroupObject : public DisplayObject
+ 	public:
+ 		virtual bool HitTest( Real contentX, Real contentY );
+ 		virtual bool CanCull() const;
++		virtual bool CanBeQuiescent() const { return true; }
+ 
+ 	public:
+ 		virtual const LuaProxyVTable& ProxyVTable() const;
+@@ -84,8 +85,29 @@ class GroupObject : public DisplayObject
+ 	public:
+ 		Rtt_Allocator* Allocator() const { return fChildren.Allocator(); }
+ 
++	private:
++		// What the transforms and culling of the children were based on, besides
++		// the state of the objects themselves
++		struct ChildContext
++		{
++			ChildContext();
++			void Update( StageObject *stage, U8 alpha, Rect& rScreenBounds );
++			bool operator==( const ChildContext& rhs ) const;
++
++			const StageObject *stage;
++			Rect screenBounds;
++			Real sx, sy, xOffset, yOffset;
++			U8 alpha;
++		};
++
++		static bool IsChildQuiescent( const DisplayObject& child );
++#ifdef Rtt_CHECK_QUIESCENT
++		void CheckQuiescent( const Rect& screenBounds ) const;
++#endif
++
+ 	private:
+ 		StageObject* fStage;
++		ChildContext fChildContext;
+ 
+ 	protected:
+ 		// Children are drawn in order, i.e. first child is drawn below the second
+diff --git a/librtt/Display/Rtt_LineObject.h b/librtt/Display/Rtt_LineObject.h
+index c402564..831fcd6 100644
+--- a/librtt/Display/Rtt_LineObject.h
++++ b/librtt/Display/Rtt_LineObject.h
+@@ -44,6 +44,7 @@ class LineObject : public DisplayObject
+ 		// MDrawable
+ 		virtual bool UpdateTransform( const Matrix& parentToDstSpace );
+ 		virtual void Prepare( const Display& display );
++		virtual bool CanBeQuiescent() const { return true; }
+ //		virtual void Translate( Real deltaX, Real deltaY );
+ 		virtual void Draw( Renderer& renderer ) const;
+ 		virtual void GetSelfBounds( Rect& rect ) const;
+diff --git a/librtt/Display/Rtt_ShapeObject.h b/librtt/Display/Rtt_ShapeObject.h
+index 72820a2..7f2ccc2 100644
+--- a/librtt/Display/Rtt_ShapeObject.h
++++ b/librtt/Display/Rtt_ShapeObject.h
+@@ -56,6 +56,7 @@ class ShapeObject : public DisplayObject
+ 	public:
+ 		virtual bool HitTest( Real contentX, Real contentY );
+ 		virtual void DidUpdateTransform( Matrix& srcToDst );
++		virtual bool CanBeQuiescent() const { return true; }
+ 		virtual ShaderResource::ProgramMod GetProgramMod() const;
+ 
+ 	public:
+diff --git a/librtt/Display/Rtt_SnapshotObject.h b/librtt/Display/Rtt_SnapshotObject.h
+index 04e886f..af4dc56 100644
+--- a/librtt/Display/Rtt_SnapshotObject.h
++++ b/librtt/Display/Rtt_SnapshotObject.h
+@@ -79,6 +79,7 @@ class SnapshotObject : public RectObject
+ 		// MDrawable
+ 		virtual bool UpdateTransform( const Matrix& parentToDstSpace );
+ 		virtual void Prepare( const Display& display );
++		virtual bool CanBeQuiescent() const { return ! IsDirty(); }
+ 		virtual void Draw( Renderer& renderer ) const;
+ 
+ 	public:
+diff --git a/librtt/Rtt_LuaProxyVTable.cpp b/librtt/Rtt_LuaProxyVTable.cpp
+index 88aea44..8f5c754 100644
+--- a/librtt/Rtt_LuaProxyVTable.cpp
++++ b/librtt/Rtt_LuaProxyVTable.cpp
+@@ -1115,7 +1115,7 @@ LuaDisplayObjectProxyVTable::ValueForKey( lua_State *L, const MLuaProxyable& obj
+     {
+         const DisplayObject& o = static_cast< const DisplayObject& >( object );
+ 
+-        lua_pushstring( L, o.fWhereDefined );
++        o.fWhereDefined.Push( L );
+ 
+         result = 1;
+     }
+@@ -1123,7 +1123,7 @@ LuaDisplayObjectProxyVTable::ValueForKey( lua_State *L, const MLuaProxyable& obj
+     {
+         const DisplayObject& o = static_cast< const DisplayObject& >( object );
+ 
+-        lua_pushstring( L, o.fWhereChanged );
++        o.fWhereChanged.Push( L );
+ 
+         result = 1;
+     }
+@@ -1337,24 +1337,10 @@ LuaDisplayObjectProxyVTable::SetValueForKey( lua_State *L, MLuaProxyable& object
+     }
+ 
+     // We changed a property so record where we are so that "_lastChange" will be available later to say where it happened
+-    // (this is a noop on non-debug builds because lua_where returns an empty string)
++    // (this does nothing when the Lua code has been stripped of its line info)
+     if (result)
+     {
+-        luaL_where(L, 1);
+-        const char *where = lua_tostring( L, -1 );
+-
+-        if (where[0] != 0)
+-        {
+-            if (o.fWhereChanged != NULL)
+-            {
+-                free((void *) o.fWhereChanged);
+-            }
+-
+-            // If this fails, the pointer will be NULL and that's handled gracefully
+-            o.fWhereChanged = strdup(where);
+-        }
+-
+-        lua_pop(L, 1);
++        o.fWhereChanged.Record( L );
+     }
+ 
+     return result;
+diff --git a/platform/linux/CMakeList.txt b/platform/linux/CMakeList.txt
+index ee16779..1aa7f11 100644
+--- a/platform/linux/CMakeList.txt
++++ b/platform/linux/CMakeList.txt
+@@ -57,6 +57,16 @@ endif()
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILER_FLAGS} -no-pie -std=c++17")
+ set(CMAKE_C_FLAGS   "${CMAKE_C_FLAGS}   ${COMMON_COMPILER_FLAGS} -no-pie")
+ 
++# Link-time optimization: slower to link, but lets the many small functions in the
++# renderer be inlined across files. Enable with -DSOLAR2D_LTO=ON.
++option(SOLAR2D_LTO "Build with link-time optimization" OFF)
++if (SOLAR2D_LTO)
++	cmake_policy(SET CMP0069 NEW)
++	include(CheckIPOSupported)
++	check_ipo_supported()
++	set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
++endif()
++
+ include_directories (
+ 	/usr/include/AL
+ 	/usr/include/freetype2
+diff --git a/platform/linux/src/Rtt_Freetype.cpp b/platform/linux/src/Rtt_Freetype.cpp
+index b651b3b..e0f8063 100644
+--- a/platform/linux/src/Rtt_Freetype.cpp
++++ b/platform/linux/src/Rtt_Freetype.cpp
+@@ -56,15 +56,21 @@ namespace Rtt
+ 	//	glyph provider implementation
+ 	//
+ 
+-	static smart_ptr<glyph_freetype_provider> sGlyphProvider;
++	// Never destroyed: when os.exit() is called, the app object may only get destroyed
++	// after this file's static objects, and it still calls setGlyphProvider( NULL ).
++	static smart_ptr<glyph_freetype_provider>& sharedGlyphProvider()
++	{
++		static smart_ptr<glyph_freetype_provider>* sProvider = new smart_ptr<glyph_freetype_provider>();
++		return *sProvider;
++	}
+ 
+ 	glyph_freetype_provider* getGlyphProvider()
+ 	{
+-		return sGlyphProvider.get();
++		return sharedGlyphProvider().get();
+ 	}
+ 	void setGlyphProvider(glyph_freetype_provider* gp)
+ 	{
+-		sGlyphProvider = gp;
++		sharedGlyphProvider() = gp;
+ 	}
+ 
+ 	glyph_freetype_provider::glyph_freetype_provider(const char* pathToApp)

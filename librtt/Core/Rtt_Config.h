@@ -388,6 +388,14 @@
 	//#define Rtt_NETWORK
 #endif
 
+// Vulkan
+// ----------------------------------------------------------------------------
+
+// Is the Vulkan backend part of this build? Always on Windows; elsewhere the build has to ask for it.
+#if defined( Rtt_WIN_ENV ) && !defined( Rtt_VULKAN )
+	#define Rtt_VULKAN
+#endif
+
 // Authoring Simulator
 // ----------------------------------------------------------------------------
 

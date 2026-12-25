@@ -34,6 +34,10 @@
 #include <utility>		// for pairs
 #include "lua.h"
 #include "lauxlib.h"
+#ifdef Rtt_VULKAN
+	#include <SDL_vulkan.h>
+	#include "Renderer/Rtt_VulkanExports.h"
+#endif
 
 using namespace Rtt;
 using namespace std;
@@ -55,6 +59,8 @@ namespace Rtt
 	SolarApp::SolarApp(const string& resourceDir)
 		: fResourceDir(resourceDir)
 		, fWindow(NULL)
+		, fGLcontext(NULL)
+		, fVulkanContext(NULL)
 		, fImCtx(NULL)
 		, fActivityIndicator(false)
 	{
@@ -67,15 +73,99 @@ namespace Rtt
 		curl_global_cleanup();
 
 		// Cleanup
-		ImGui_ImplOpenGL3_Shutdown();
-		ImGui_ImplSDL2_Shutdown();
-		ImGui::DestroyContext();
+		if (fImCtx)
+		{
+			ImGui::SetCurrentContext(fImCtx);
+			if (fGLcontext)
+			{
+				ImGui_ImplOpenGL3_Shutdown();
+			}
+			ImGui_ImplSDL2_Shutdown();
+			ImGui::DestroyContext(fImCtx);
+		}
 
-		SDL_GL_DeleteContext(fGLcontext);
+#ifdef Rtt_VULKAN
+		if (fVulkanContext)
+		{
+			VulkanExports::DestroyVulkanContext(fVulkanContext);
+		}
+#endif
+		if (fGLcontext)
+		{
+			SDL_GL_DeleteContext(fGLcontext);
+		}
 		SDL_DestroyWindow(fWindow);
 		SDL_Quit();
 	}
 
+#ifdef Rtt_VULKAN
+	static bool CreateVulkanSurface(void* userData, void* instance, void* surfaceOut)
+	{
+		return SDL_Vulkan_CreateSurface((SDL_Window*)userData, (VkInstance)instance, (VkSurfaceKHR*)surfaceOut);
+	}
+
+	static void GetVulkanWindowSize(void* userData, int* width, int* height)
+	{
+		SDL_Vulkan_GetDrawableSize((SDL_Window*)userData, width, height);
+	}
+
+	static void ReleaseApp()
+	{
+		app = NULL;
+	}
+
+	bool SolarApp::InitVulkan()
+	{
+		fWindow = SDL_CreateWindow("", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 0, 0, SDL_WINDOW_VULKAN | SDL_WINDOW_ALLOW_HIGHDPI);
+		if (fWindow)
+		{
+			unsigned int count = 0;
+			SDL_Vulkan_GetInstanceExtensions(fWindow, &count, NULL);
+			vector<const char*> extensions(count);
+
+			if (count > 0 && SDL_Vulkan_GetInstanceExtensions(fWindow, &count, extensions.data()))
+			{
+				VulkanSurfaceParams params = {};
+				params.fInstanceExtensions = extensions.data();
+				params.fInstanceExtensionCount = count;
+				params.fCreateSurface = &CreateVulkanSurface;
+				params.fGetSize = &GetVulkanWindowSize;
+				params.fUserData = fWindow;
+
+				if (VulkanExports::CreateVulkanContext(params, &fVulkanContext))
+				{
+					// Only for its input handling: there is no Vulkan renderer for ImGui here, see RenderGUI()
+					fImCtx = ImGui::CreateContext();
+					ImGui_ImplSDL2_InitForVulkan(fWindow);
+					SetIcon();
+
+					// os.exit() leaves everything to the exit handlers. The drivers have installed theirs by now,
+					// so have ours run before them, while Vulkan can still be shut down.
+					atexit(&ReleaseApp);
+					return true;
+				}
+			}
+		}
+
+		// Clean up, so OpenGL can start over
+		if (fVulkanContext)
+		{
+			VulkanExports::DestroyVulkanContext(fVulkanContext);
+			fVulkanContext = NULL;
+		}
+		if (fWindow)
+		{
+			SDL_DestroyWindow(fWindow);
+			fWindow = NULL;
+		}
+		return false;
+	}
+#else
+	bool SolarApp::InitVulkan()
+	{
+		return false;
+	}
+#endif
 
 	bool SolarApp::InitSDL()
 	{
@@ -100,6 +190,28 @@ namespace Rtt
 		SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 8);
 		SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 		SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE | SDL_GL_CONTEXT_PROFILE_COMPATIBILITY);
+
+		// The simulator draws its menus and dialogs into the same window with OpenGL, so it stays there.
+		if (!IsRunningOnSimulator())
+		{
+			ProjectSettings settings;
+			settings.LoadFromDirectory(fResourceDir.c_str());
+			bool requireVulkan = settings.Backend() == "requireVulkan";
+
+			if (requireVulkan || settings.Backend() == "wantVulkan")
+			{
+				if (InitVulkan())
+				{
+					return true;
+				}
+				if (requireVulkan)
+				{
+					Rtt_LogException("Unable to start Vulkan, which this app requires\n");
+					return false;
+				}
+				Rtt_LogException("Unable to start Vulkan, using OpenGL instead\n");
+			}
+		}
 
 		uint32_t windowStyle = SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
 		fWindow = SDL_CreateWindow("", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 0, 0, windowStyle);
@@ -447,6 +559,18 @@ namespace Rtt
 		if (fImCtx == NULL)
 			return;
 
+		if (fVulkanContext)
+		{
+			// TODO: native text fields, web views and the activity indicator need an ImGui renderer for Vulkan
+			static bool sWarned = false;
+			if (!sWarned && (fActivityIndicator || !fNativeObjects.empty()))
+			{
+				sWarned = true;
+				Rtt_LogException("WARNING: native.* display objects are not drawn by the Vulkan backend on Linux yet\n");
+			}
+			return;
+		}
+
 		SDL_GL_MakeCurrent(fWindow, fGLcontext);
 		ImGui::SetCurrentContext(fImCtx);
 
@@ -511,7 +635,7 @@ namespace Rtt
 		fNativeObjects.push_back(obj);
 
 		// sanity check
-		Rtt_ASSERT(fNativeObjects < 1000);
+		Rtt_ASSERT(fNativeObjects.size() < 1000);
 	}
 
 	void SolarApp::RemoveDisplayObject(LinuxDisplayObject* obj)

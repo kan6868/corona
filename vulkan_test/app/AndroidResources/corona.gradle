@@ -1,0 +1,20 @@
+// Turns on the Vulkan backend of the engine, the same as "gradlew -Psolar2dVulkan=true ...".
+//
+// This has an effect only when the engine is built from source along with the app, i.e. from platform/android.
+// The Simulator packages apps with a Corona.aar that was built before, which has the backend or does not.
+//
+// Pass -Psolar2dVulkan=false to build without it regardless.
+
+def engine = rootProject.findProject(':Corona')
+
+if (project.hasProperty('solar2dVulkan')) {
+    logger.lifecycle("Vulkan backend: solar2dVulkan=${project.property('solar2dVulkan')}, as given to Gradle")
+} else if (engine == null) {
+    logger.warn('Vulkan backend: this build uses a prebuilt Corona.aar, which has to be built with -Psolar2dVulkan=true')
+} else if (engine.state.executed) {
+    // sdk/build.gradle.kts has looked at the property already.
+    throw new GradleException('Vulkan backend: set too late, use "gradlew -Psolar2dVulkan=true ..." instead')
+} else {
+    rootProject.ext.solar2dVulkan = 'true'
+    logger.lifecycle('Vulkan backend: enabled by AndroidResources/corona.gradle')
+}

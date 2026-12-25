@@ -171,6 +171,22 @@ JNIEXPORT void JNICALL Java_com_ansca_corona_JavaToNativeShim_nativeReinitialize
 
 /*
  * Class:     com_ansca_corona_JavaToNativeShim
+ * Method:    nativeVulkanSurfaceCreated
+ * Signature: (JLandroid/view/Surface;)Z
+ */
+JNIEXPORT jboolean JNICALL Java_com_ansca_corona_JavaToNativeShim_nativeVulkanSurfaceCreated
+  (JNIEnv *, jclass, jlong, jobject);
+
+/*
+ * Class:     com_ansca_corona_JavaToNativeShim
+ * Method:    nativeVulkanSurfaceDestroyed
+ * Signature: (J)V
+ */
+JNIEXPORT void JNICALL Java_com_ansca_corona_JavaToNativeShim_nativeVulkanSurfaceDestroyed
+  (JNIEnv *, jclass, jlong);
+
+/*
+ * Class:     com_ansca_corona_JavaToNativeShim
  * Method:    nativeUnloadResources
  * Signature: ()V
  */

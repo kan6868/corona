@@ -57,6 +57,11 @@
 #include "AndroidGLView.h"
 #include "NativeToJavaBridge.h"
 
+#ifdef Rtt_VULKAN
+	#include <android/native_window_jni.h>
+	#include "Renderer/Rtt_VulkanExports.h"
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
@@ -81,6 +86,8 @@ JavaToNativeBridge::JavaToNativeBridge()
 	fRuntimeDelegate( NULL ),
 	fIsResourcesLoaded( false ),
 	fCoronaRuntime( NULL ),
+	fVulkanContext( NULL ),
+	fVulkanWindow( NULL ),
 	fNativeToJavaBridge( NULL )
 {
 	fGravityAccel[0] = fGravityAccel[1] = fGravityAccel[2] = 0.0f;
@@ -170,6 +177,14 @@ JavaToNativeBridge::Init(
 		fRuntime = Rtt_NEW( & fPlatform->GetAllocator(), Rtt::Runtime( * fPlatform ) );
 
 		fNativeToJavaBridge->SetRuntime( fRuntime );
+
+#ifdef Rtt_VULKAN
+		if ( fVulkanContext )
+		{
+			Rtt::VulkanExports::SetCacheDirectory( fVulkanContext, systemCachesDir.getUTF8() );
+			fRuntime->SetBackend( "vulkanBackend", fVulkanContext );
+		}
+#endif
 		
 		fView->SetNativeToJavaBridge( fNativeToJavaBridge );
 
@@ -255,6 +270,73 @@ JavaToNativeBridge::ReinitializeRenderer()
 	}
 }
 
+bool
+JavaToNativeBridge::VulkanSurfaceCreated( JNIEnv *env, jobject surface )
+{
+#ifdef Rtt_VULKAN
+	NativeTrace trace( "JavaToNativeBridge::VulkanSurfaceCreated" );
+
+	ANativeWindow *window = surface ? ANativeWindow_fromSurface( env, surface ) : NULL;
+	if ( !window )
+	{
+		return false;
+	}
+
+	Rtt::VulkanSurfaceParams params = {};
+	params.fWindow = window;
+
+	bool result = false;
+	if ( fVulkanContext )
+	{
+		result = Rtt::VulkanExports::RecreateSurface( fVulkanContext, params );
+	}
+	else if ( !fRuntime ) // too late once the app is up and running with OpenGL
+	{
+		result = Rtt::VulkanExports::CreateVulkanContext( params, &fVulkanContext );
+		if ( !result )
+		{
+			Rtt::VulkanExports::DestroyVulkanContext( fVulkanContext );
+			fVulkanContext = NULL;
+		}
+	}
+
+	// n.b. the previous one was let go of along with its surface
+	if ( fVulkanWindow )
+	{
+		ANativeWindow_release( fVulkanWindow );
+	}
+	fVulkanWindow = window;
+
+	if ( !result )
+	{
+		ANativeWindow_release( fVulkanWindow );
+		fVulkanWindow = NULL;
+	}
+
+	return result;
+#else
+	return false;
+#endif
+}
+
+void
+JavaToNativeBridge::VulkanSurfaceDestroyed()
+{
+#ifdef Rtt_VULKAN
+	NativeTrace trace( "JavaToNativeBridge::VulkanSurfaceDestroyed" );
+
+	if ( fVulkanContext )
+	{
+		Rtt::VulkanExports::DestroySurface( fVulkanContext );
+	}
+	if ( fVulkanWindow )
+	{
+		ANativeWindow_release( fVulkanWindow );
+		fVulkanWindow = NULL;
+	}
+#endif
+}
+
 void
 JavaToNativeBridge::UnloadResources()
 {
@@ -297,6 +379,15 @@ JavaToNativeBridge::Deinit()
 	// So we NULL out the member variables of the persistent static instance.
 	Rtt_DELETE( fRuntime );
 	fRuntime = NULL;
+
+#ifdef Rtt_VULKAN
+	VulkanSurfaceDestroyed();
+	if ( fVulkanContext )
+	{
+		Rtt::VulkanExports::DestroyVulkanContext( fVulkanContext );
+		fVulkanContext = NULL;
+	}
+#endif
 	
 	Rtt_DELETE( fRuntimeDelegate );
 	fRuntimeDelegate = NULL;
@@ -804,6 +895,13 @@ JavaToNativeBridge::Pause()
 	// Suspend the Corona runtime.
 	fRuntime->Suspend();
 	fNativeToJavaBridge->OnRuntimeSuspended();
+
+#ifdef Rtt_VULKAN
+	if ( fVulkanContext )
+	{
+		Rtt::VulkanExports::WillSuspend( fVulkanContext );
+	}
+#endif
 
 	// Free up memory by deleting loaded resources such as bitmaps and audio data. This will help prevent this
 	// app from being terminated by the operating system if there is not enough memory to load the next activity.

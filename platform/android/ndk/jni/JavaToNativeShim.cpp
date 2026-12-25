@@ -321,6 +321,18 @@ Java_com_ansca_corona_JavaToNativeShim_nativeReinitializeRenderer(JNIEnv * env, 
     JavaToNativeBridgeFromMemoryAddress(bridgeAddress)->ReinitializeRenderer();
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_ansca_corona_JavaToNativeShim_nativeVulkanSurfaceCreated(JNIEnv * env, jclass c, jlong bridgeAddress, jobject surface )
+{
+    return JavaToNativeBridgeFromMemoryAddress(bridgeAddress)->VulkanSurfaceCreated( env, surface ) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_ansca_corona_JavaToNativeShim_nativeVulkanSurfaceDestroyed(JNIEnv * env, jclass c, jlong bridgeAddress )
+{
+    JavaToNativeBridgeFromMemoryAddress(bridgeAddress)->VulkanSurfaceDestroyed();
+}
+
 /* Call to render the next GL frame */
 void
 Java_com_ansca_corona_JavaToNativeShim_nativeRender( JNIEnv * env, jclass c, jlong bridgeAddress )

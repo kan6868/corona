@@ -10,6 +10,7 @@
 #include "Renderer/Rtt_VulkanContext.h"
 #include "Renderer/Rtt_VulkanCommandBuffer.h"
 
+#include "Renderer/Rtt_FormatExtensionList.h"
 #include "Renderer/Rtt_FrameBufferObject.h"
 #include "Renderer/Rtt_VulkanFrameBufferObject.h"
 #include "Renderer/Rtt_VulkanGeometry.h"
@@ -147,18 +148,25 @@ VulkanCommandBuffer::VulkanCommandBuffer( Rtt_Allocator* allocator, VulkanRender
 	fProgram( NULL ),
 	fDefaultFBO( NULL ),
 	fCurrentGeometry( NULL ),
+	fBaseVertex( 0U ),
 //	fTimerQueries( new U32[kTimerQueryCount] ),
 //	fTimerQueryIndex( 0 ),
 	fElapsedTimeGPU( 0.0f ),
 	fRenderer( renderer ),
 	fContentSize( allocator, Uniform::kVec2 ),
+	fViewportWidth( 0 ),
+	fViewportHeight( 0 ),
+	fIsCapture( false ),
 	fPipeline( VK_NULL_HANDLE ),
-	fSwapchain( VK_NULL_HANDLE )
+	fSwapchain( VK_NULL_HANDLE ),
+	fAppliedProgram( NULL ),
+	fAppliedVersion( Program::kMaskCount0 )
 {
 	for(U32 i = 0; i < Uniform::kNumBuiltInVariables; ++i)
 	{
 		fUniformUpdates[i].uniform = NULL;
 		fUniformUpdates[i].timestamp = 0;
+		fAppliedTimestamps[i] = 0;
 	}
 
 	for (U32 i = 0; i < kNumTextures; ++i)
@@ -278,6 +286,8 @@ VulkanCommandBuffer::PopFrameBufferObject()
 		}
 
 		RecordTextures();
+		ResetAppliedUniforms();
+		UpdateContentSize();
 	}
 }
 
@@ -310,6 +320,9 @@ VulkanCommandBuffer::PushFrameBufferObject( FrameBufferObject * fbo )
 
 	if (isOffscreen)
 	{
+		ResetAppliedUniforms();
+		UpdateContentSize();
+
 		WRITE_COMMAND( kCommandFetchRenderState );
 
 		Write<VkPipelineColorBlendAttachmentState>( fRenderer.GetColorBlendState() );
@@ -358,6 +371,91 @@ VulkanCommandBuffer::BindGeometry( Geometry* geometry )
 	Write<GPUResource*>( geometry->GetGPUResource() );
 
 	fCurrentGeometry = geometry;
+	fBaseVertex = 0U;
+}
+
+void
+VulkanCommandBuffer::BindVertexFormat( FormatExtensionList* extensionList, U16 fullCount, U16 vertexSize, U32 offset )
+{
+	// The renderer has its offsets begin at 0 again from here on, in terms of this one. This happens when geometry of its
+	// own follows some that is stored on the GPU, e.g. an indexed mesh. OpenGL moves the attribute pointers instead.
+	fBaseVertex = offset;
+
+	// n.b. there is no format to speak of, since GetVertexAttributes() rules extensions out.
+	Rtt_ASSERT( !extensionList || 0U == extensionList->GetAttributeCount() );
+}
+
+void
+VulkanCommandBuffer::BindInstancing( U32 count, Geometry::Vertex* instanceData )
+{
+	Rtt_ASSERT_NOT_REACHED(); // cf. GetVertexAttributes()
+}
+
+bool
+VulkanCommandBuffer::HasFramebufferBlit( bool * canScale ) const
+{
+	if (canScale)
+	{
+		*canScale = false;
+	}
+
+	return false;
+}
+
+void
+VulkanCommandBuffer::GetVertexAttributes( VertexAttributeSupport & support ) const
+{
+	// Nothing beyond the built-in ones, so far.
+	support.maxCount = 0U;
+	support.hasInstancing = false;
+	support.hasPerInstance = false;
+	support.hasDivisors = false;
+	support.suffix = NULL;
+}
+
+// Mention what is missing, but only once, as these can come up every frame.
+#define WARN_UNSUPPORTED( what )	\
+	do {	\
+		static bool sWarned = false;	\
+		if (!sWarned) { sWarned = true; Rtt_LogException( "WARNING: " what " not supported with Vulkan yet\n" ); }	\
+	} while (0)
+
+void
+VulkanCommandBuffer::CaptureRect( FrameBufferObject* fbo, Texture& texture, const Rect& rect, const Rect& rawRect )
+{
+	WARN_UNSUPPORTED( "textures of type \"capture\" are" );
+}
+
+void
+VulkanCommandBuffer::ClearDepth( Real depth )
+{
+	WARN_UNSUPPORTED( "depth buffers are" );
+}
+
+void
+VulkanCommandBuffer::ClearStencil( U32 stencil )
+{
+	WARN_UNSUPPORTED( "stencil buffers are" );
+}
+
+void
+VulkanCommandBuffer::AddCommand( const CoronaCommand * command )
+{
+	WARN_UNSUPPORTED( "rendering commands of plugins are" );
+}
+
+void
+VulkanCommandBuffer::IssueCommand( U16 id, const void * data, U32 size )
+{
+	WARN_UNSUPPORTED( "rendering commands of plugins are" );
+}
+
+bool
+VulkanCommandBuffer::WriteNamedUniform( const char * uniformName, const void * data, unsigned int size )
+{
+	WARN_UNSUPPORTED( "uniforms written by plugins are" );
+
+	return false;
 }
 
 void 
@@ -506,7 +604,20 @@ VulkanCommandBuffer::SetViewport( int x, int y, int width, int height )
 	Write<int>(width);
 	Write<int>(-height);
 	
-	fContentSize.SetValue( width, abs( height ) );
+	fViewportWidth = width;
+	fViewportHeight = height;
+
+	UpdateContentSize();
+}
+
+void
+VulkanCommandBuffer::UpdateContentSize()
+{
+	// This is for gl_FragCoord. In OpenGL that counts from the bottom of the window, but from the top one here. Offscreen the
+	// first row is the same one for both, cf. kCommandSetViewport, so there is nothing to turn around: the shell looks for 0.
+	const bool isOffscreen = fIsCapture || fFBOStack.size() > 1U;
+
+	fContentSize.SetValue( Real( fViewportWidth ), isOffscreen ? Rtt_REAL_0 : Real( fViewportHeight ) );
 
 	BindUniform( &fContentSize, Uniform::kContentSize );
 }
@@ -567,7 +678,7 @@ VulkanCommandBuffer::Draw( U32 offset, U32 count, Geometry::PrimitiveType type )
 		case Geometry::kLineLoop:		Write<VkPrimitiveTopology>(VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);		break;
 		default: Rtt_ASSERT_NOT_REACHED(); break;
 	}
-	Write<U32>(offset);
+	Write<U32>(fBaseVertex + offset);
 	Write<U32>(count);
 }
 
@@ -700,6 +811,8 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				fFrameResources->fUserData->Reset( device );
 				fFrameResources->fTextures->Reset( device );
 
+				ResetAppliedUniforms();
+
 				fProgram = NULL;
 				fCurrentGeometry = NULL;
 
@@ -708,7 +821,6 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 					fCurrentTextures[i] = NULL;
 				}
 
-				Buffer( 0 ).AllowMark();
 			}
 
 			else
@@ -724,8 +836,9 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 
 	std::sort( fOffscreenSequence.begin(), fOffscreenSequence.end() );
 
-	VulkanUniforms uniforms;
-	VulkanUserData userData;
+	// What the buffers and push constants held last, in this command buffer: only changes are sent on.
+	VulkanUniforms uniforms = {};
+	VulkanUserData userData = {};
 	PushConstantState pushConstants;
 
 	U32 numPasses = 1U + fOffscreenSequence.size();
@@ -739,6 +852,14 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 	else
 	{
 		numPasses = 0U;
+
+		// Nowhere to draw. Forget what was recorded for offscreen, or it would end up in the next frame.
+		for (OffscreenNode & node : fOffscreenSequence)
+		{
+			Rtt_DELETE( node.fBuffer );
+		}
+
+		fOffscreenSequence.clear();
 	}
 
 	std::vector< VulkanGeometry * > geometryList;
@@ -788,7 +909,6 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 		
 		VulkanGeometry * geometry = NULL;
 		VulkanFrameBufferObject * fbo = NULL;
-		U32 stages = 0U;
 
 		for( U32 i = 0; i < fNumCommands; ++i )
 		{
@@ -876,8 +996,6 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 						geometry->Bind( fRenderer, commandBuffer );
 					}
 
-					Buffer( 0 ).ResetMark();
-
 					DEBUG_PRINT( "BEGIN RENDER PASS " );
 					CHECK_ERROR_AND_BREAK;
 				}
@@ -933,7 +1051,11 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					U32 unit = Read<U32>();
 					VulkanTexture* texture = Read<VulkanTexture*>();
-					texture->Bind( *fFrameResources->fTextures, descriptorImageInfo[unit] );
+
+					if (texture) // n.b. there are kinds this backend cannot create, e.g. for video
+					{
+						texture->Bind( *fFrameResources->fTextures, descriptorImageInfo[unit] );
+					}
 
 					DEBUG_PRINT( "Bind Texture: texture=%p unit=%i Vulkan ID=%" PRIx64,
 									texture,
@@ -951,8 +1073,6 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 					{
 						SetDidUseTime( true );
 					}
-					
-					stages = Program::Version::kWireframe != fCurrentDrawVersion ? program->GetPushConstantStages() : 0U;
 
 					DEBUG_PRINT( "Bind Program: program=%p version=%i", program, fCurrentDrawVersion );
 					CHECK_ERROR_AND_BREAK;
@@ -1026,8 +1146,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					READ_UNIFORM_DATA( Real );
 					U32 index = Read<U32>();
-					U8 * data = PointToUniform( index, location.fOffset );
-					memcpy( data, &value, sizeof( Real ) );
+					WriteToUniform( index, location.fOffset, &value, sizeof( Real ) );
 					DEBUG_PRINT( "Set Uniform: value=%f location=%i", value, location.fOffset );
 					CHECK_ERROR_AND_BREAK;
 				}
@@ -1035,8 +1154,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					READ_UNIFORM_DATA( Vec2 );
 					U32 index = Read<U32>();
-					U8 * data = PointToUniform( index, location.fOffset );
-					memcpy( data, &value, sizeof( Vec2 ) );
+					WriteToUniform( index, location.fOffset, &value, sizeof( Vec2 ) );
 					DEBUG_PRINT( "Set Uniform: value=(%f, %f) location=%i", value.data[0], value.data[1], location.fOffset );
 					CHECK_ERROR_AND_BREAK;
 				}
@@ -1044,8 +1162,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					READ_UNIFORM_DATA( Vec3 );
 					U32 index = Read<U32>();
-					U8 * data = PointToUniform( index, location.fOffset );
-					memcpy( data, &value, sizeof( Vec3 ) );
+					WriteToUniform( index, location.fOffset, &value, sizeof( Vec3 ) );
 					DEBUG_PRINT( "Set Uniform: value=(%f, %f, %f) location=%i", value.data[0], value.data[1], value.data[2], location.fOffset );
 					CHECK_ERROR_AND_BREAK;
 				}
@@ -1053,8 +1170,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					READ_UNIFORM_DATA( Vec4 );
 					U32 index = Read<U32>();
-					U8 * data = PointToUniform( index, location.fOffset );
-					memcpy( data, &value, sizeof( Vec4 ) );
+					WriteToUniform( index, location.fOffset, &value, sizeof( Vec4 ) );
 					DEBUG_PRINT( "Set Uniform: value=(%f, %f, %f, %f) location=%i", value.data[0], value.data[1], value.data[2], value.data[3], location.fOffset );
 					CHECK_ERROR_AND_BREAK;
 				}
@@ -1062,12 +1178,9 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					READ_UNIFORM_DATA( Mat3 );
 					U32 index = Read<U32>();
-					U8 * data = PointToUniform( index, location.fOffset );
 					for (int i = 0; i < 3; ++i)
 					{
-						memcpy( data, &value.data[i * 3], sizeof( Vec3 ) );
-
-						data += sizeof( float ) * 4;
+						WriteToUniform( index, location.fOffset + i * 4 * sizeof( float ), &value.data[i * 3], sizeof( Vec3 ) );
 					}
 					DEBUG_PRINT_MATRIX( "Set Uniform: value=", value.data, 9 );
 					CHECK_ERROR_AND_BREAK;
@@ -1076,8 +1189,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					READ_UNIFORM_DATA( Mat4 );
 					U32 index = Read<U32>();
-					U8 * data = PointToUniform( index, location.fOffset );
-					memcpy( data, &value, sizeof( Mat4 ) );
+					WriteToUniform( index, location.fOffset, &value, sizeof( Mat4 ) );
 					DEBUG_PRINT_MATRIX( "Set Uniform: value=", value.data, 16 );
 					CHECK_ERROR_AND_BREAK;
 				}
@@ -1126,12 +1238,9 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 					READ_UNIFORM_DATA_WITH_PROGRAM( Mat3 );
 					if (location.IsValid())
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
 						for (int i = 0; i < 3; ++i)
 						{
-							memcpy( data, &value.data[i * 3], sizeof( Vec3 ) );
-
-							data += sizeof( float ) * 4;
+							pushConstants.Write( location.fOffset + i * 4 * sizeof( float ), &value.data[i * 3], sizeof( Vec3 ) );
 						}
 					}
 					DEBUG_PRINT_MATRIX( "Set Push Constant: value=", value.data, 9 );
@@ -1164,14 +1273,17 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				case kCommandApplyUniformFromPointerScalar:
 				{
 					READ_UNIFORM_DATA_WITH_PROGRAM( Real );
-					if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
+					if (!location.IsValid())
+					{
+						// not used by this program
+					}
+					else if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
 					{
 						pushConstants.Write( location.fOffset, &value, sizeof( Real ) );
 					}
-					else if (location.IsValid())
+					else
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
-						memcpy( data, &value, sizeof( Real ) );
+						WriteToUniform( index, location.fOffset, &value, sizeof( Real ) );
 					}
 					DEBUG_PRINT( "Set Uniform: value=%f location=%i", value, location.fOffset );
 					CHECK_ERROR_AND_BREAK;
@@ -1179,14 +1291,17 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				case kCommandApplyUniformFromPointerVec2:
 				{
 					READ_UNIFORM_DATA_WITH_PROGRAM( Vec2 );
-					if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
+					if (!location.IsValid())
+					{
+						// not used by this program
+					}
+					else if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
 					{
 						pushConstants.Write( location.fOffset, &value, sizeof( Vec2 ) );
 					}
-					else if (location.IsValid())
+					else
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
-						memcpy( data, &value, sizeof( Vec2 ) );
+						WriteToUniform( index, location.fOffset, &value, sizeof( Vec2 ) );
 					}
 					DEBUG_PRINT( "Set Uniform: value=(%f, %f) location=%i", value.data[0], value.data[1], location.fOffset );
 					CHECK_ERROR_AND_BREAK;
@@ -1194,14 +1309,17 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				case kCommandApplyUniformFromPointerVec3:
 				{
 					READ_UNIFORM_DATA_WITH_PROGRAM( Vec3 );
-					if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
+					if (!location.IsValid())
+					{
+						// not used by this program
+					}
+					else if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
 					{
 						pushConstants.Write( location.fOffset, &value, sizeof( Vec3 ) );
 					}
-					else if (location.IsValid())
+					else
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
-						memcpy( data, &value, sizeof( Vec3 ) );
+						WriteToUniform( index, location.fOffset, &value, sizeof( Vec3 ) );
 					}
 					DEBUG_PRINT( "Set Uniform: value=(%f, %f, %f) location=%i", value.data[0], value.data[1], value.data[2], location.fOffset );
 					CHECK_ERROR_AND_BREAK;
@@ -1209,14 +1327,17 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				case kCommandApplyUniformFromPointerVec4:
 				{
 					READ_UNIFORM_DATA_WITH_PROGRAM( Vec4 );
-					if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
+					if (!location.IsValid())
+					{
+						// not used by this program
+					}
+					else if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
 					{
 						pushConstants.Write( location.fOffset, &value, sizeof( Vec4 ) );
 					}
-					else if (location.IsValid())
+					else
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
-						memcpy( data, &value, sizeof( Vec4 ) );
+						WriteToUniform( index, location.fOffset, &value, sizeof( Vec4 ) );
 					}
 					DEBUG_PRINT( "Set Uniform: value=(%f, %f, %f, %f) location=%i", value.data[0], value.data[1], value.data[2], value.data[3], location.fOffset );
 					CHECK_ERROR_AND_BREAK;
@@ -1224,7 +1345,11 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				case kCommandApplyUniformFromPointerMat3:
 				{
 					READ_UNIFORM_DATA_WITH_PROGRAM( Mat3 );
-					if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
+					if (!location.IsValid())
+					{
+						// not used by this program
+					}
+					else if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
 					{
 						size_t offset = location.fOffset;
 
@@ -1235,14 +1360,11 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 							offset += sizeof( float ) * 4;
 						}
 					}
-					else if (location.IsValid())
+					else
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
 						for (int i = 0; i < 3; ++i)
 						{
-							memcpy( data, &value.data[i * 3], sizeof( Vec3 ) );
-
-							data += sizeof( float ) * 4;
+							WriteToUniform( index, location.fOffset + i * 4 * sizeof( float ), &value.data[i * 3], sizeof( Vec3 ) );
 						}
 					}
 					DEBUG_PRINT_MATRIX( "Set Uniform: value=", value.data, 9 );
@@ -1251,14 +1373,17 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				case kCommandApplyUniformFromPointerMat4:
 				{
 					READ_UNIFORM_DATA_WITH_PROGRAM( Mat4 );
-					if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
+					if (!location.IsValid())
+					{
+						// not used by this program
+					}
+					else if (program->HavePushConstantUniforms() && Descriptor::IsPushConstant( index, true ))
 					{
 						pushConstants.Write( location.fOffset, &value, sizeof( Mat4 ) );
 					}
-					else if (location.IsValid())
+					else
 					{
-						U8 * data = PointToUniform( index, location.fOffset );
-						memcpy( data, &value, sizeof( Mat4 ) );
+						WriteToUniform( index, location.fOffset, &value, sizeof( Mat4 ) );
 					}
 					DEBUG_PRINT_MATRIX( "Set Uniform: value=", value.data, 16 );
 					CHECK_ERROR_AND_BREAK;
@@ -1351,7 +1476,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 				{
 					VkClearValue value = Read<VkClearValue>();
 
-					clearValues.push_back( value );
+					clearValues.assign( 1U, value ); // n.b. the last one counts
 
 					DEBUG_PRINT( "Clear " );
 					CHECK_ERROR_AND_BREAK;
@@ -1362,7 +1487,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 					U32 offset = Read<U32>();
 					U32 count = Read<U32>();
 
-					if (PrepareDraw( commandBuffer, mode, descriptorImageInfo, pushConstants, stages ))
+					if (PrepareDraw( commandBuffer, mode, descriptorImageInfo, pushConstants ))
 					{
 						vkCmdDraw( commandBuffer, count, 1U, offset, 0U );
 					}
@@ -1375,7 +1500,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 					VkPrimitiveTopology mode = Read<VkPrimitiveTopology>();
 					U32 count = Read<U32>();
 
-					if (PrepareDraw( commandBuffer, mode, descriptorImageInfo, pushConstants, stages ))
+					if (PrepareDraw( commandBuffer, mode, descriptorImageInfo, pushConstants ))
 					{
 						// The first argument, offset, is currently unused. If support for non-
 						// VBO based indexed rendering is added later, an offset may be needed.
@@ -1414,6 +1539,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 //	VULKAN_CHECK_ERROR();
 	VkResult endResult = VK_SUCCESS, submitResult = VK_SUCCESS;
 	bool usingSwapchainImage = ~0U != imageIndex;
+	VkSemaphore renderFinished = usingSwapchainImage ? fRenderer.GetRenderFinishedSemaphore( imageIndex ) : VK_NULL_HANDLE;
 
 	if (VK_NULL_HANDLE != commandBuffer)
 	{
@@ -1430,7 +1556,7 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 
 			if (usingSwapchainImage)
 			{
-				submitInfo.pSignalSemaphores = &fFrameResources->fRenderFinished;
+				submitInfo.pSignalSemaphores = &renderFinished;
 				submitInfo.pWaitDstStageMask = &waitStage;
 				submitInfo.pWaitSemaphores = &fFrameResources->fImageAvailable;
 				submitInfo.signalSemaphoreCount = 1U;
@@ -1450,11 +1576,20 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 		presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
 		presentInfo.pImageIndices = &imageIndex;
 		presentInfo.pSwapchains = &fSwapchain;
-		presentInfo.pWaitSemaphores = &fFrameResources->fRenderFinished;
+		presentInfo.pWaitSemaphores = &renderFinished;
 		presentInfo.swapchainCount = 1U;
 		presentInfo.waitSemaphoreCount = 1U;
 
 		VkResult presentResult = vkQueuePresentKHR( context->GetPresentQueue(), &presentInfo );
+
+	#ifdef __ANDROID__
+		// This is reported for every frame while the device is held sideways, see UpdateSwapchainDetails(). When the
+		// window does change, we get a new surface.
+		if (VK_SUBOPTIMAL_KHR == presentResult)
+		{
+			presentResult = VK_SUCCESS;
+		}
+	#endif
 
 		if (VK_ERROR_OUT_OF_DATE_KHR == presentResult || VK_SUBOPTIMAL_KHR == presentResult)
 		{
@@ -1470,6 +1605,13 @@ VulkanCommandBuffer::Execute( bool measureGPU )
 		else if (presentResult != VK_SUCCESS)
 		{
 			Rtt_TRACE_SIM(( "ERROR: Failed to present swap chain image!" ));
+
+			if (VK_ERROR_SURFACE_LOST_KHR == presentResult)
+			{
+				fRenderer.SetSwapchainInvalid( true );
+
+				presentResult = VK_SUCCESS; // carry on, the platform is going to give us another one
+			}
 		}
 
 		fExecuteResult = presentResult;
@@ -1531,6 +1673,9 @@ bool VulkanCommandBuffer::Wait( VulkanContext * context, FrameResources * frameR
 			else
 			{
 				Rtt_TRACE_SIM(( "ERROR: Failed to acquire swap chain image!" ));
+
+				fRenderer.ForceInvalidation(); // as when presenting: build another swapchain and draw again, next frame
+				fRenderer.SetSwapchainInvalid( true );
 			}
 		}
 
@@ -1538,6 +1683,8 @@ bool VulkanCommandBuffer::Wait( VulkanContext * context, FrameResources * frameR
 		{
 			WRITE_COMMAND( kCommandBeginCapture );
 		}
+
+		fIsCapture = VK_NULL_HANDLE == swapchain;
 
 		if (ok)
 		{
@@ -1554,9 +1701,11 @@ VulkanCommandBuffer::BeginFrame()
 	fFrameResources = NULL;
 	fPipeline = VK_NULL_HANDLE;
 	fSwapchain = VK_NULL_HANDLE;
+
+	ResetAppliedUniforms();
 }
 
-bool VulkanCommandBuffer::PrepareDraw( VkCommandBuffer commandBuffer, VkPrimitiveTopology topology, std::vector< VkDescriptorImageInfo > & descriptorImageInfo, PushConstantState & pushConstants, U32 stages )
+bool VulkanCommandBuffer::PrepareDraw( VkCommandBuffer commandBuffer, VkPrimitiveTopology topology, std::vector< VkDescriptorImageInfo > & descriptorImageInfo, PushConstantState & pushConstants )
 {
 	bool canDraw = VK_NULL_HANDLE != commandBuffer;
 
@@ -1578,15 +1727,9 @@ bool VulkanCommandBuffer::PrepareDraw( VkCommandBuffer commandBuffer, VkPrimitiv
 			}
 
 			VkDevice device = fRenderer.GetContext()->GetDevice();
-			VkDescriptorSet sets[3] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
-			uint32_t dynamicOffsets[2] = {}, count = 0U, nsets = 0U;
+			VkPipelineLayout pipelineLayout = fRenderer.GetPipelineLayout();
 
-			std::vector< VkMappedMemoryRange > memoryRanges;
-
-			static_assert( Descriptor::kUniforms < Descriptor::kUserData, "Uniforms / buffer in unexpected order" );
-			static_assert( Descriptor::kUserData < Descriptor::kTexture, "Buffer / textures in unexpected order" );
-
-			U32 first = 2U; // try to do better
+			static_assert( 0 == Descriptor::kUniforms && 1 == Descriptor::kUserData && 2 == Descriptor::kTexture, "Descriptors in unexpected order" ); // cf. shell_default_vulkan.lua
 
 			for (U32 i = 0; i < 2; ++i)
 			{
@@ -1594,60 +1737,50 @@ bool VulkanCommandBuffer::PrepareDraw( VkCommandBuffer commandBuffer, VkPrimitiv
 
 				if (desc.fDirty)
 				{
-					if (i < first)
+					VkMappedMemoryRange range;
+					VkDescriptorSet set = VK_NULL_HANDLE;
+					uint32_t dynamicOffset = 0U;
+
+					if (desc.AddMemory( range, set, dynamicOffset ))
 					{
-						first = i;
+						vkFlushMappedMemoryRanges( device, 1U, &range );
+						vkCmdBindDescriptorSets( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, i, 1U, &set, 1U, &dynamicOffset );
 					}
 
-					desc.TryToAddDynamicOffset( dynamicOffsets, count );
-					desc.TryToAddMemory( memoryRanges, sets, nsets );
-					desc.TryToMark();
+					desc.fDirty = 0U;
 				}
 			}
 
 			if (fFrameResources->fTextures->fDirty)
 			{
-				sets[nsets++] = AddTextureSet( descriptorImageInfo );
-			}
+				VkDescriptorSet set = AddTextureSet( descriptorImageInfo );
 
-			VkPipelineLayout pipelineLayout = fRenderer.GetPipelineLayout();
-
-			if (nsets > 0U)
-			{
-				if (!memoryRanges.empty())
+				if (VK_NULL_HANDLE != set)
 				{
-					vkFlushMappedMemoryRanges( device, memoryRanges.size(), memoryRanges.data() );
+					vkCmdBindDescriptorSets( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, Descriptor::kTexture, 1U, &set, 0U, NULL );
 				}
 
-				if (2U == nsets && !fFrameResources->fUserData->fDirty) // split?
-				{
-					Rtt_ASSERT( 0U == first );
-					Rtt_ASSERT( 1U == count );
-
-					vkCmdBindDescriptorSets( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0U, 1U, &sets[0], 1U, dynamicOffsets );
-					vkCmdBindDescriptorSets( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 2U, 1U, &sets[1], 0U, NULL );
-				}
-
-				else
-				{
-					vkCmdBindDescriptorSets( commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, first, nsets, sets, count, dynamicOffsets );
-				}
+				fFrameResources->fTextures->fDirty = 0U;
 			}
 
 			if (pushConstants.IsValid())
 			{
-				U32 offset = pushConstants.Offset(), size = pushConstants.Range();
+				U32 offset = pushConstants.Offset(), size = pushConstants.Range(), limit = fRenderer.GetPushConstantsSize();
 
-				vkCmdPushConstants( commandBuffer, pipelineLayout, stages, offset, size, pushConstants.GetData( offset ) );
+				if (offset + size > limit)
+				{
+					size = limit - offset;
+				}
+
+				// n.b. these must be the stages from the layout, whichever of them the program uses
+				vkCmdPushConstants( commandBuffer, pipelineLayout, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, offset, size, pushConstants.GetData( offset ) );
+
+				pushConstants.Reset();
 			}
 		}
 	}
 
-	fFrameResources->fUniforms->fDirty = 0U;
-	fFrameResources->fUserData->fDirty = 0U;
-	fFrameResources->fTextures->fDirty = 0U;
-
-	pushConstants.Reset();
+	// n.b. if we could not draw, any changes stay dirty for the next one
 
 	return canDraw;
 }
@@ -1657,25 +1790,9 @@ VkDescriptorSet VulkanCommandBuffer::AddTextureSet( const std::vector< VkDescrip
 	VulkanContext * context = fRenderer.GetContext();
 	TexturesDescriptor & desc = *static_cast< TexturesDescriptor * >( fFrameResources->fTextures );
 
-	VkDescriptorSetAllocateInfo allocInfo = {};
-	VkDescriptorSetLayout layout = fRenderer.GetTextureLayout();
+	VkDescriptorSet set = desc.AllocateSet( context );
 
-	allocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-	allocInfo.descriptorPool = desc.fPool;
-	allocInfo.descriptorSetCount = 1U;
-	allocInfo.pSetLayouts = &layout;
-				
-	VkDescriptorSet set = VK_NULL_HANDLE;
-	VkResult result = vkAllocateDescriptorSets( context->GetDevice(), &allocInfo, &set );
-
-	if (VK_ERROR_OUT_OF_POOL_MEMORY == result)
-	{
-		Rtt_TRACE_SIM(( "ERROR: Exhausted texture descriptors" ));
-
-		return VK_NULL_HANDLE;
-	}
-
-	else if (VK_SUCCESS == result)
+	if (VK_NULL_HANDLE != set)
 	{
 		std::vector< VkWriteDescriptorSet > writes;
 
@@ -1711,7 +1828,10 @@ VkDescriptorSet VulkanCommandBuffer::AddTextureSet( const std::vector< VkDescrip
 			previousMask = currentMask;
 		}
          
-		Rtt_ASSERT( inUse );
+		if (writes.empty())
+		{
+			return VK_NULL_HANDLE; // nothing valid to show
+		}
 
 		// If the images were only partially bound, but this is not supported by the hardware, populate
 		// the unoccupied slots with one of the valid entries.
@@ -1788,14 +1908,28 @@ void VulkanCommandBuffer::ApplyUniforms( GPUResource* resource )
 {
 	VulkanProgram* vulkanProgram = static_cast< VulkanProgram * >( resource );
 
+	// In OpenGL uniforms belong to the program, so stay put until next time. Here they are part of the command
+	// buffer: programs share the same memory, and framebuffers are recorded in a different order than they run in.
+	bool sameProgram = vulkanProgram == fAppliedProgram && fCurrentPrepVersion == fAppliedVersion;
+
 	for( U32 i = 0; i < Uniform::kNumBuiltInVariables; ++i)
 	{
 		const UniformUpdate& update = fUniformUpdates[i];
-		if( update.uniform && update.timestamp != vulkanProgram->GetUniformTimestamp( i, fCurrentPrepVersion ) )
+		if( update.uniform && !( sameProgram && update.timestamp == fAppliedTimestamps[i] ) )
 		{
 			ApplyUniform( *vulkanProgram, i );
+
+			fAppliedTimestamps[i] = update.timestamp;
 		}
 	}
+
+	fAppliedProgram = vulkanProgram;
+	fAppliedVersion = fCurrentPrepVersion;
+}
+
+void VulkanCommandBuffer::ResetAppliedUniforms()
+{
+	fAppliedProgram = NULL;
 }
 
 void VulkanCommandBuffer::ApplyPushConstant( Uniform * uniform, size_t offset, const size_t * translationOffset, VulkanProgram * program, U32 index )
@@ -1895,7 +2029,6 @@ void VulkanCommandBuffer::WriteUniform( Uniform* uniform )
 void VulkanCommandBuffer::ApplyUniform( VulkanProgram & vulkanProgram, U32 index )
 {
 	const UniformUpdate& update = fUniformUpdates[index];
-	vulkanProgram.SetUniformTimestamp( index, fCurrentPrepVersion, update.timestamp );
 
 	bool isValid = vulkanProgram.IsValid( fCurrentPrepVersion );
 	VulkanProgram::Location location = vulkanProgram.GetUniformLocation( Uniform::kViewProjectionMatrix + index, fCurrentPrepVersion );
@@ -1950,7 +2083,7 @@ void VulkanCommandBuffer::ApplyUniform( VulkanProgram & vulkanProgram, U32 index
 
 		if (Descriptor::IsPushConstant( index, false ))
 		{
-			const U32 translationOffset = 0U; // used only to check if mask constant
+			const size_t translationOffset = 0U; // used only to check if mask constant
 
 			ApplyPushConstant( uniform, 0U, Descriptor::IsMaskPushConstant( index ) ? &translationOffset : NULL, &vulkanProgram, index );
 		}
@@ -1982,13 +2115,17 @@ void VulkanCommandBuffer::ApplyUniform( VulkanProgram & vulkanProgram, U32 index
 	}
 }
 
-U8 * VulkanCommandBuffer::PointToUniform( U32 index, size_t offset )
+void VulkanCommandBuffer::WriteToUniform( U32 index, size_t offset, const void * value, size_t size )
 {
 	BufferDescriptor & desc = BufferForIndex( index );
+	U8 * data = desc.fWorkspace + offset;
 
-	desc.fDirty |= 1U << index;
+	if (!desc.HasContents() || memcmp( data, value, size ) != 0)
+	{
+		memcpy( data, value, size );
 
-	return desc.fWorkspace + offset;
+		desc.fDirty |= 1U << index;
+	}
 }
 
 BufferDescriptor & VulkanCommandBuffer::Buffer( U32 index )
@@ -2013,6 +2150,16 @@ BufferDescriptor & VulkanCommandBuffer::BufferForIndex( U32 index )
 	return Buffer( descIndex );
 }
 
+VulkanCommandBuffer::PushConstantState::PushConstantState()
+{
+	memset( fData, 0, sizeof( fData ) );
+	memset( fUniforms, 0, sizeof( fUniforms ) );
+
+	// A new command buffer starts out with undefined values, so begin with everything.
+	lowerOffset = 0U;
+	upperOffset = sizeof( VulkanPushConstants ) - 4U * sizeof( float );
+}
+
 void VulkanCommandBuffer::PushConstantState::Reset()
 {
 	upperOffset = 0U;
@@ -2021,27 +2168,27 @@ void VulkanCommandBuffer::PushConstantState::Reset()
 
 void VulkanCommandBuffer::PushConstantState::Write( U32 offset, const void * src, size_t size )
 {
+	if (offset + size > sizeof( VulkanPushConstants ) || 0 == memcmp( GetData( offset ), src, size ))
+	{
+		return;
+	}
+
 	memcpy( GetData( offset ), src, size );
 
-	U32 offset1 = offset & 0xF0;
-	U32 offset2 = (offset + size - 1) & 0xF0;
+	// Whole vectors:
+	U32 offset1 = offset & ~0xFU;
+	U32 offset2 = (offset + size - 1) & ~0xFU;
 
 	if (IsValid())
 	{
-		if (offset1 < lowerOffset)
-		{
-			lowerOffset = offset1;
-		}
-
-		if (offset2 > upperOffset)
-		{
-			upperOffset = offset2;
-		}
+		lowerOffset = (std::min)( lowerOffset, offset1 );
+		upperOffset = (std::max)( upperOffset, offset2 );
 	}
 
 	else
 	{
-		lowerOffset = upperOffset = offset;
+		lowerOffset = offset1;
+		upperOffset = offset2;
 	}
 }
 

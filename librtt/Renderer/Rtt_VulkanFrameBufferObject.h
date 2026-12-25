@@ -30,10 +30,18 @@ struct RenderPassData;
 class RenderPassBuilder {
 	public:
 		struct AttachmentOptions {
-			VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+			AttachmentOptions()
+			:	samples( VK_SAMPLE_COUNT_1_BIT ),
+				finalLayout( VK_IMAGE_LAYOUT_UNDEFINED ),
+				isResolve( false ),
+				isResult( false )
+			{
+			}
+
+			VkSampleCountFlagBits samples;
 			VkImageLayout finalLayout;
-			bool isResolve = false;
-			bool isResult = false; // n.b. already implied by isResolve
+			bool isResolve;
+			bool isResult; // n.b. already implied by isResolve
 		};
 
 		void AddColorAttachment( VkFormat format, const AttachmentOptions & options = AttachmentOptions() );

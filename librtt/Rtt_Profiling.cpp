@@ -444,20 +444,29 @@ ProfilingEntryRAII::ProfilingEntryRAII( ProfilingState& state, int id )
 
     else
     {
-        Rtt_ASSERT_NOT_REACHED(); // possible, but indicates misuse
+        // This frame started while another one is still being updated. On Windows that is how it goes when Lua code ends up
+        // in something that handles window messages before it returns, such as system.openURL() or a dialog: the timer that
+        // drives the frames is one of them. The entries belong to the outer frame, so stay out of those.
+        fProfiling = NULL;
+
+        Rtt_ASSERT( id != state.GetRenderID() ); // no Lua code runs while rendering, so this one does indicate misuse
     }
 }
 
 ProfilingEntryRAII::~ProfilingEntryRAII()
 {
-    Rtt_ASSERT( fProfiling );
-
-    fProfiling->Commit( fState );
+    if ( fProfiling )
+    {
+        fProfiling->Commit( fState );
+    }
 }
 
 void ProfilingEntryRAII::Add( const Profiling::Payload& payload ) const
 {
-    fProfiling->AddEntry( payload );
+    if ( fProfiling )
+    {
+        fProfiling->AddEntry( payload );
+    }
 }
 
 // ----------------------------------------------------------------------------

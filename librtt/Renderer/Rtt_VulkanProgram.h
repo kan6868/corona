@@ -210,7 +210,6 @@ class VulkanProgram : public GPUResource
 		U32 fPushConstantStages;
 		bool fPushConstantUniforms;
 
-		static U32 sID;
 
 		friend class VulkanContext;
 };

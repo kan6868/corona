@@ -38,6 +38,8 @@ public class JavaToNativeShim {
     			String systemCachesDir, String expansionFileDir, int w, int h, int orientation, boolean isCoronaKit);
     private static native void nativeRender(long bridgeAddress);
     private static native void nativeReinitializeRenderer(long bridgeAddress);
+    private static native boolean nativeVulkanSurfaceCreated(long bridgeAddress, android.view.Surface surface);
+    private static native void nativeVulkanSurfaceDestroyed(long bridgeAddress);
     private static native String nativeGetKeyNameFromKeyCode(int keyCode);
     private static native int nativeGetMaxTextureSize(long bridgeAddress);
 	private static native int nativeGetHorizontalMarginInPixels(long bridgeAddress);
@@ -212,6 +214,27 @@ public class JavaToNativeShim {
 			return;
 		}
 		nativeReinitializeRenderer(runtime.getJavaToNativeBridgeAddress());
+	}
+
+	/**
+	 * Has the native side render to the given surface with Vulkan.
+	 * @return Returns false if that is not possible.
+	 */
+	public static boolean vulkanSurfaceCreated(CoronaRuntime runtime, android.view.Surface surface)
+	{
+		if (runtime == null || runtime.wasDisposed() || runtime.getJavaToNativeBridgeAddress() == 0) {
+			return false;
+		}
+		return nativeVulkanSurfaceCreated(runtime.getJavaToNativeBridgeAddress(), surface);
+	}
+
+	/** Has the native side let go of the last surface given to vulkanSurfaceCreated(). */
+	public static void vulkanSurfaceDestroyed(CoronaRuntime runtime)
+	{
+		if (runtime == null || runtime.wasDisposed() || runtime.getJavaToNativeBridgeAddress() == 0) {
+			return;
+		}
+		nativeVulkanSurfaceDestroyed(runtime.getJavaToNativeBridgeAddress());
 	}
 
 	public static String getKeyNameFromKeyCode(int keyCode)

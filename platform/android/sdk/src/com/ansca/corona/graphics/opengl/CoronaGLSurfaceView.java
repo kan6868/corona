@@ -44,11 +44,24 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 
 	private com.ansca.corona.CoronaRuntime fCoronaRuntime;
 
+	/** Hands the window over to Vulkan if the app wants that, else null. */
+	private VulkanSurfaceFactory fVulkanSurfaceFactory;
+
 	/**
 	 * Creates a new OpenGL surface used to render Corona's content.
 	 * @param context Reference to the context. Cannot be null.
 	 */
 	public CoronaGLSurfaceView(android.content.Context context, com.ansca.corona.CoronaRuntime runtime, boolean isCoronaKit, boolean wantsDepthBuffer, boolean wantsStencilBuffer) {
+		this(context, runtime, isCoronaKit, wantsDepthBuffer, wantsStencilBuffer, null);
+	}
+
+	/**
+	 * Creates a new surface used to render Corona's content.
+	 * @param context Reference to the context. Cannot be null.
+	 * @param backend Set to "wantVulkan" or "requireVulkan" to render with Vulkan, where the former falls back to OpenGL.
+	 *                Anything else, including null, means OpenGL.
+	 */
+	public CoronaGLSurfaceView(android.content.Context context, com.ansca.corona.CoronaRuntime runtime, boolean isCoronaKit, boolean wantsDepthBuffer, boolean wantsStencilBuffer, String backend) {
 		super(context);
 
 		// Validate.
@@ -146,7 +159,14 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 		int depthSize = wantsDepthBuffer ? 16 : 0;
 		int stencilSize = wantsStencilBuffer ? 8 : 0;
 
-		setEGLConfigChooser(8, 8, 8, 8, depthSize, stencilSize);
+		if (VulkanSurfaceFactory.isWanted(backend)) {
+			fVulkanSurfaceFactory = new VulkanSurfaceFactory(runtime, VulkanSurfaceFactory.isRequired(backend), depthSize, stencilSize);
+			setEGLConfigChooser(fVulkanSurfaceFactory);
+			setEGLWindowSurfaceFactory(fVulkanSurfaceFactory);
+		}
+		else {
+			setEGLConfigChooser(8, 8, 8, 8, depthSize, stencilSize);
+		}
 
 		// Attach the renderer to the surface.
 		fRenderer = new CoronaRenderer(this, runtime, isCoronaKit);
@@ -283,6 +303,11 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 		}
 	}
 
+	/** Determines if the content is rendered with Vulkan rather than OpenGL. This is known once there is a surface. */
+	public boolean isUsingVulkan() {
+		return (fVulkanSurfaceFactory != null) && fVulkanSurfaceFactory.isUsingVulkan();
+	}
+
 	/** Informs the OpenGL rendering system to clear the first rendered frame. */
 	public void clearFirstSurface() {
 		fRenderer.clearFirstSurface();
@@ -358,7 +383,10 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 			
 			// Unload textures that belonged to the previous OpenGL context which are no longer valid.
 			// This forces textures to be re-loaded for the new OpenGL context.
-			com.ansca.corona.JavaToNativeShim.unloadResources(fCoronaRuntime);
+			// Note: With Vulkan they do not depend on it.
+			if (!fView.isUsingVulkan()) {
+				com.ansca.corona.JavaToNativeShim.unloadResources(fCoronaRuntime);
+			}
 		}
 
 		/**

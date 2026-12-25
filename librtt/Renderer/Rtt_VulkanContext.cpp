@@ -8,6 +8,7 @@
 //////////////////////////////////////////////////////////////////////////////
 
 #include "Renderer/Rtt_VulkanContext.h"
+#include "Renderer/Rtt_VulkanCommandBuffer.h"
 #include "Renderer/Rtt_VulkanProgram.h"
 #include "Renderer/Rtt_VulkanRenderer.h"
 #include "Renderer/Rtt_VulkanTexture.h"
@@ -16,6 +17,9 @@
 #include <shaderc/shaderc.h>
 #include <pthread.h>
 #include <algorithm>
+#include <stdio.h>
+#include <string.h>
+#include <iterator>
 #include <limits>
 #include <tuple>
 #include <utility>
@@ -45,6 +49,30 @@ void
 VulkanExports::PopulateMultisampleDetails( void * context )
 {
 	VulkanContext::PopulateMultisampleDetails( *static_cast< VulkanContext * >( context ) );
+}
+
+void
+VulkanExports::SetCacheDirectory( void * context, const char * directory )
+{
+	static_cast< VulkanContext * >( context )->SetCacheDirectory( directory );
+}
+
+void
+VulkanExports::DestroySurface( void * context )
+{
+	static_cast< VulkanContext * >( context )->DestroySurface();
+}
+
+bool
+VulkanExports::RecreateSurface( void * context, const VulkanSurfaceParams & params )
+{
+	return static_cast< VulkanContext * >( context )->RecreateSurface( params );
+}
+
+void
+VulkanExports::WillSuspend( void * context )
+{
+	static_cast< VulkanContext * >( context )->UpdateCaches( true );
 }
 
 void
@@ -146,6 +174,14 @@ VulkanContext::VulkanContext()
 	fPipelineCache( VK_NULL_HANDLE ),
 	fSwapchain( VK_NULL_HANDLE ),
 	fSampleCountFlags( VK_SAMPLE_COUNT_1_BIT ),
+	fGetWindowSize( NULL ),
+	fWindowUserData( NULL ),
+	fNextShadersID( 0U ),
+	fDiscards( 1U ),
+	fDiscardIndex( 0U ),
+	fShadersDirty( false ),
+	fPipelinesDirty( false ),
+	fFramesUntilSave( 0U ),
 	fCompiler( NULL ),
 	fCompileOptions( NULL )
 {
@@ -153,16 +189,38 @@ VulkanContext::VulkanContext()
 
 VulkanContext::~VulkanContext()
 {
-	VulkanProgram::CleanUpCompiler( fCompiler, fCompileOptions );
-
-	for (auto & renderPass : fRenderPasses)
+	if (fCompilerThread.joinable())
 	{
-		vkDestroyRenderPass( fDevice, renderPass.second.fPass, fAllocator );
+		fCompilerThread.join();
 	}
 
-	vkDestroyCommandPool( fDevice, fSingleTimeCommandsPool, fAllocator );
+	VulkanProgram::CleanUpCompiler( fCompiler, fCompileOptions );
+
+	// n.b. creation can stop at any step (no driver, no suitable device...), in which case we are
+	// destroyed on the way to the fallback and the later functions were never even loaded.
+	if (VK_NULL_HANDLE != fDevice)
+	{
+		vkDeviceWaitIdle( fDevice );
+		UpdateCaches( true );
+		FlushDiscards();
+
+		vkDestroyPipelineCache( fDevice, fPipelineCache, fAllocator );
+
+		for (auto & renderPass : fRenderPasses)
+		{
+			vkDestroyRenderPass( fDevice, renderPass.second.fPass, fAllocator );
+		}
+
+		vkDestroyCommandPool( fDevice, fSingleTimeCommandsPool, fAllocator );
+		vkDestroyDevice( fDevice, fAllocator );
+	}
+
+	if (VK_NULL_HANDLE == fInstance)
+	{
+		return;
+	}
+
     vkDestroySurfaceKHR( fInstance, fSurface, fAllocator );
-    vkDestroyDevice( fDevice, fAllocator );
 #ifdef Rtt_DEBUG
     auto func = ( PFN_vkDestroyDebugUtilsMessengerEXT ) vkGetInstanceProcAddr( fInstance, "vkDestroyDebugUtilsMessengerEXT" );
 
@@ -179,7 +237,7 @@ VulkanContext::~VulkanContext()
 const RenderPassData *
 VulkanContext::AddRenderPass( const RenderPassKey & key, VkRenderPass renderPass )
 {
-	RenderPassData data = { fRenderPasses.size(), renderPass };
+	RenderPassData data = { static_cast< U32 >( fRenderPasses.size() ), renderPass };
 	auto result = fRenderPasses.insert( std::make_pair( key, data ) );
 
 	return result.second ? &result.first->second : NULL;
@@ -335,7 +393,25 @@ VulkanContext::CopyBuffer( VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize 
 
     copyRegion.size = size;
 
+    // Earlier frames could still be reading what we replace, and later ones have to see the new contents.
+    const VkAccessFlags readFlags = VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT;
+    VkBufferMemoryBarrier barrier = {};
+
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcAccessMask = readFlags;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = dstBuffer;
+    barrier.size = VK_WHOLE_SIZE;
+
+    vkCmdPipelineBarrier( commandBuffer, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0U, NULL, 1U, &barrier, 0U, NULL );
     vkCmdCopyBuffer( commandBuffer, srcBuffer, dstBuffer, 1U, &copyRegion );
+
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = readFlags;
+
+    vkCmdPipelineBarrier( commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, 0U, NULL, 1U, &barrier, 0U, NULL );
 
     EndSingleTimeCommands( commandBuffer );
 }
@@ -365,6 +441,441 @@ VulkanContext::WaitOnFence( VkFence fence )
 	Rtt_ASSERT( VK_NULL_HANDLE != fence );
 
 	vkWaitForFences( fDevice, 1U, &fence, VK_TRUE, (std::numeric_limits< uint64_t >::max)() );
+}
+
+static void
+RunDiscards( std::vector< std::function< void () > > & discards )
+{
+	for (auto & destroy : discards)
+	{
+		destroy();
+	}
+
+	discards.clear();
+}
+
+void
+VulkanContext::Discard( const std::function< void () > & destroy )
+{
+	fDiscards[fDiscardIndex].push_back( destroy );
+}
+
+void
+VulkanContext::BeginDiscards( U32 frameIndex )
+{
+	if (frameIndex >= fDiscards.size())
+	{
+		fDiscards.resize( frameIndex + 1U );
+	}
+
+	RunDiscards( fDiscards[frameIndex] );
+
+	fDiscardIndex = frameIndex;
+}
+
+void
+VulkanContext::FlushDiscards()
+{
+	for (auto & discards : fDiscards)
+	{
+		RunDiscards( discards );
+	}
+}
+
+U32
+VulkanContext::GetPushConstantsSize() const
+{
+#ifdef Rtt_VULKAN_MAX_PUSH_CONSTANTS // for testing the paths of more modest devices
+	const uint32_t maxSize = Rtt_VULKAN_MAX_PUSH_CONSTANTS;
+#else
+	const uint32_t maxSize = fDeviceDetails.properties.limits.maxPushConstantsSize;
+#endif
+
+	return (std::min)( maxSize, uint32_t( sizeof( VulkanPushConstants ) ) );
+}
+
+// ----------------------------------------------------------------------------
+
+namespace /*anonymous*/
+{
+	const U32 kCacheVersion = 1U; // increment if anything about the files, or how shaders get translated, changes
+	const U32 kFramesUntilSave = 120U;
+	const size_t kMaxShaderWords = 2U * 1024U * 1024U; // 8 MB, just as a precaution
+
+	struct ShaderCacheHeader {
+		U32 fMagic;
+		U32 fVersion;
+		U32 fSpirvVersion;
+		U32 fSpirvRevision;
+		U64 fChecksum; // of everything following
+
+		ShaderCacheHeader()
+		:	fMagic( 0x53565253U ),
+			fVersion( kCacheVersion ),
+			fSpirvVersion( 0U ),
+			fSpirvRevision( 0U ),
+			fChecksum( 0U )
+		{
+			unsigned int version = 0U, revision = 0U;
+
+			shaderc_get_spv_version( &version, &revision );
+
+			fSpirvVersion = version;
+			fSpirvRevision = revision;
+		}
+	};
+
+	// Drivers are supposed to check this data on their own, but some have been known to crash instead.
+	struct PipelineCacheHeader {
+		U32 fMagic;
+		U32 fVersion;
+		U32 fVendorID;
+		U32 fDeviceID;
+		U32 fDriverVersion;
+		U8 fUUID[VK_UUID_SIZE];
+		U32 fUnused;
+		U64 fChecksum;
+
+		PipelineCacheHeader( const VkPhysicalDeviceProperties & properties )
+		:	fMagic( 0x53565250U ),
+			fVersion( kCacheVersion ),
+			fVendorID( properties.vendorID ),
+			fDeviceID( properties.deviceID ),
+			fDriverVersion( properties.driverVersion ),
+			fUnused( 0U ),
+			fChecksum( 0U )
+		{
+			memcpy( fUUID, properties.pipelineCacheUUID, sizeof( fUUID ) );
+		}
+	};
+
+	U64 Hash( const void * data, size_t size, U64 seed = 14695981039346656037ULL )
+	{
+		const U8 * bytes = static_cast< const U8 * >( data );
+		U64 result = seed;
+
+		for (size_t i = 0; i < size; ++i)
+		{
+			result = (result ^ bytes[i]) * 1099511628211ULL;
+		}
+
+		return result;
+	}
+
+#ifdef _WIN32
+	// Paths are in UTF-8, which the standard functions do not understand there.
+	std::wstring ToWide( const std::string & path )
+	{
+		std::wstring result( path.size() + 1U, L'\0' );
+		int count = MultiByteToWideChar( CP_UTF8, 0, path.c_str(), int( path.size() ), &result[0], int( result.size() ) );
+
+		result.resize( count > 0 ? count : 0 );
+
+		return result;
+	}
+
+	FILE * OpenFile( const std::string & path, const wchar_t * mode )
+	{
+		return _wfopen( ToWide( path ).c_str(), mode );
+	}
+
+	#define CACHE_FILE_MODE( mode ) L##mode
+#else
+	FILE * OpenFile( const std::string & path, const char * mode )
+	{
+		return fopen( path.c_str(), mode );
+	}
+
+	#define CACHE_FILE_MODE( mode ) mode
+#endif
+
+	bool ReadCacheFile( const std::string & path, std::vector< U8 > & contents )
+	{
+		FILE * file = OpenFile( path, CACHE_FILE_MODE( "rb" ) );
+
+		if (!file)
+		{
+			return false;
+		}
+
+		U8 buffer[16384];
+		size_t count;
+
+		while ((count = fread( buffer, 1U, sizeof( buffer ), file )) > 0U)
+		{
+			contents.insert( contents.end(), buffer, buffer + count );
+		}
+
+		fclose( file );
+
+		return true;
+	}
+
+	// The app could be stopped at any time, so never leave half of a file.
+	void WriteCacheFile( const std::string & path, const void * header, size_t headerSize, const std::vector< U8 > & contents )
+	{
+		std::string temp = path + ".tmp";
+		FILE * file = OpenFile( temp, CACHE_FILE_MODE( "wb" ) );
+
+		if (file)
+		{
+			bool ok = fwrite( header, headerSize, 1U, file ) == 1U && fwrite( contents.data(), 1U, contents.size(), file ) == contents.size();
+
+			ok = 0 == fclose( file ) && ok;
+
+		#ifdef _WIN32
+			if (!ok || !MoveFileExW( ToWide( temp ).c_str(), ToWide( path ).c_str(), MOVEFILE_REPLACE_EXISTING ))
+			{
+				DeleteFileW( ToWide( temp ).c_str() );
+			}
+		#else
+			if (!ok || rename( temp.c_str(), path.c_str() ) != 0)
+			{
+				remove( temp.c_str() );
+			}
+		#endif
+		}
+	}
+
+	// Does the file begin with this header, and is the rest intact?
+	template< typename Header > bool CheckHeader( Header & expected, const std::vector< U8 > & contents )
+	{
+		if (contents.size() < sizeof( Header ))
+		{
+			return false;
+		}
+
+		expected.fChecksum = Hash( contents.data() + sizeof( Header ), contents.size() - sizeof( Header ) );
+
+		return 0 == memcmp( &expected, contents.data(), sizeof( Header ) );
+	}
+}
+
+void
+VulkanContext::SetCacheDirectory( const char * directory )
+{
+	if (directory && *directory && fCacheDirectory.empty())
+	{
+		fCacheDirectory = directory;
+
+		LoadShaders();
+		LoadPipelines();
+	}
+}
+
+VulkanContext::ShaderKey
+VulkanContext::GetShaderKey( int kind, const std::string & source )
+{
+	U64 first = Hash( source.data(), source.size() );
+	U64 second = Hash( source.data(), source.size(), 0x9E3779B97F4A7C15ULL ^ (U64( source.size() ) << 8U) ^ U64( kind ) );
+
+	return ShaderKey( first, second );
+}
+
+bool
+VulkanContext::FindShader( int kind, const std::string & source, std::vector< uint32_t > & code ) const
+{
+	auto iter = fShaders.find( GetShaderKey( kind, source ) );
+
+	if (fShaders.end() == iter)
+	{
+		return false;
+	}
+
+	code = iter->second;
+
+	return true;
+}
+
+void
+VulkanContext::AddShader( int kind, const std::string & source, const uint32_t * code, size_t wordCount )
+{
+	if (!fCacheDirectory.empty())
+	{
+		fShaders[GetShaderKey( kind, source )].assign( code, code + wordCount );
+
+		fShadersDirty = true;
+		fFramesUntilSave = kFramesUntilSave;
+	}
+}
+
+void
+VulkanContext::DidAddPipeline()
+{
+	if (VK_NULL_HANDLE != fPipelineCache)
+	{
+		fPipelinesDirty = true;
+		fFramesUntilSave = kFramesUntilSave;
+	}
+}
+
+void
+VulkanContext::UpdateCaches( bool now )
+{
+	if (!fShadersDirty && !fPipelinesDirty)
+	{
+		return;
+	}
+
+	if (now || 0U == fFramesUntilSave || 0U == --fFramesUntilSave)
+	{
+		if (fShadersDirty)
+		{
+			SaveShaders();
+		}
+
+		if (fPipelinesDirty)
+		{
+			SavePipelines();
+		}
+
+		fShadersDirty = fPipelinesDirty = false;
+	}
+}
+
+static const char kShadersFile[] = "/vulkan_shaders.cache";
+static const char kPipelinesFile[] = "/vulkan_pipelines.cache";
+
+void
+VulkanContext::LoadShaders()
+{
+	std::vector< U8 > contents;
+	ShaderCacheHeader header;
+
+	if (!ReadCacheFile( fCacheDirectory + kShadersFile, contents ) || !CheckHeader( header, contents ))
+	{
+		return;
+	}
+
+	const size_t kEntrySize = 3U * sizeof( U64 ); // key, word count
+
+	for (size_t pos = sizeof( header ); pos + kEntrySize <= contents.size(); )
+	{
+		U64 entry[3];
+
+		memcpy( entry, contents.data() + pos, kEntrySize );
+
+		pos += kEntrySize;
+
+		if (entry[2] > (contents.size() - pos) / sizeof( uint32_t ))
+		{
+			break;
+		}
+
+		size_t size = size_t( entry[2] ) * sizeof( uint32_t );
+		std::vector< uint32_t > & code = fShaders[ShaderKey( entry[0], entry[1] )];
+
+		code.resize( size_t( entry[2] ) );
+		memcpy( code.data(), contents.data() + pos, size );
+
+		pos += size;
+	}
+}
+
+void
+VulkanContext::SaveShaders()
+{
+	std::vector< U8 > contents;
+	size_t wordCount = 0U;
+
+	for (auto & shader : fShaders)
+	{
+		wordCount += shader.second.size();
+
+		if (wordCount > kMaxShaderWords)
+		{
+			break;
+		}
+
+		U64 entry[3] = { shader.first.first, shader.first.second, U64( shader.second.size() ) };
+		const U8 * entryBytes = reinterpret_cast< const U8 * >( entry ), * code = reinterpret_cast< const U8 * >( shader.second.data() );
+
+		contents.insert( contents.end(), entryBytes, entryBytes + sizeof( entry ) );
+		contents.insert( contents.end(), code, code + shader.second.size() * sizeof( uint32_t ) );
+	}
+
+	ShaderCacheHeader header;
+
+	header.fChecksum = Hash( contents.data(), contents.size() );
+
+	WriteCacheFile( fCacheDirectory + kShadersFile, &header, sizeof( header ), contents );
+}
+
+void
+VulkanContext::LoadPipelines()
+{
+	std::vector< U8 > contents;
+	PipelineCacheHeader header( fDeviceDetails.properties );
+	VkPipelineCacheCreateInfo createInfo = {};
+
+	createInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
+
+	if (ReadCacheFile( fCacheDirectory + kPipelinesFile, contents ) && CheckHeader( header, contents ))
+	{
+		createInfo.initialDataSize = contents.size() - sizeof( header );
+		createInfo.pInitialData = contents.data() + sizeof( header );
+	}
+
+	if (vkCreatePipelineCache( fDevice, &createInfo, fAllocator, &fPipelineCache ) != VK_SUCCESS)
+	{
+		fPipelineCache = VK_NULL_HANDLE; // this is optional
+	}
+}
+
+void
+VulkanContext::SavePipelines()
+{
+	size_t size = 0U;
+
+	if (VK_SUCCESS == vkGetPipelineCacheData( fDevice, fPipelineCache, &size, NULL ) && size > 0U)
+	{
+		std::vector< U8 > contents( size );
+
+		if (VK_SUCCESS == vkGetPipelineCacheData( fDevice, fPipelineCache, &size, contents.data() ))
+		{
+			contents.resize( size );
+
+			PipelineCacheHeader header( fDeviceDetails.properties );
+
+			header.fChecksum = Hash( contents.data(), contents.size() );
+
+			WriteCacheFile( fCacheDirectory + kPipelinesFile, &header, sizeof( header ), contents );
+		}
+	}
+}
+
+// ----------------------------------------------------------------------------
+
+shaderc_compiler *
+VulkanContext::GetCompiler()
+{
+	if (fCompilerThread.joinable())
+	{
+		fCompilerThread.join();
+	}
+
+	return fCompiler;
+}
+
+// The first shader takes about a hundred times as long as the following ones, since the compiler sets up all
+// of the built-in functions then. So have it done with one that does not matter, while we load other things.
+void
+VulkanContext::WarmUpCompiler()
+{
+	if (fShaders.empty() && !fCompilerThread.joinable()) // with a cache, chances are the compiler is not even needed
+	{
+		shaderc_compiler * compiler = fCompiler;
+
+		fCompilerThread = std::thread( [compiler]()
+		{
+			const char source[] = "#version 450\nvoid main() {}\n";
+
+			for (shaderc_shader_kind kind : { shaderc_vertex_shader, shaderc_fragment_shader })
+			{
+				shaderc_result_release( shaderc_compile_into_spv( compiler, source, sizeof( source ) - 1U, kind, "warm-up", "main", NULL ) );
+			}
+		} );
+	}
 }
 
 void
@@ -452,9 +963,9 @@ StringIdentity( const char * str )
 }
 
 template<typename I, typename F> bool
-FindString( I & i1, I & i2, const char * str, F && getString )
+FindString( I i1, I i2, const char * str, F && getString )
 {
-	return std::find_if( i1, i2, [str, getString]( const I::value_type & other ) { return strcmp( str, getString( other ) ) == 0; } ) != i2;
+	return std::find_if( i1, i2, [str, getString]( const typename std::iterator_traits< I >::value_type & other ) { return strcmp( str, getString( other ) ) == 0; } ) != i2;
 }
 
 static void
@@ -510,14 +1021,14 @@ AppInfo()
 }
 
 static VkInstance
-MakeInstance( VkApplicationInfo * appInfo, const char * extension, const VkAllocationCallbacks * allocator, VkDebugUtilsMessengerEXT * debugMessenger )
+MakeInstance( VkApplicationInfo * appInfo, const std::vector< const char * > & surfaceExtensions, const VkAllocationCallbacks * allocator, VkDebugUtilsMessengerEXT * debugMessenger )
 {
 	VkInstanceCreateInfo createInfo = {};
 
 	createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
 	createInfo.pApplicationInfo = appInfo;
 
-	std::vector< const char * > extensions = { VK_KHR_SURFACE_EXTENSION_NAME, extension }, optional;
+	std::vector< const char * > extensions( surfaceExtensions ), optional;
 	unsigned int extensionCount = 0U;
 
 	vkEnumerateInstanceExtensionProperties( NULL, &extensionCount, NULL );
@@ -764,31 +1275,6 @@ ChoosePhysicalDevice( VkInstance instance, VkSurfaceKHR surface )
 		// Maximum possible size of textures affects graphics quality
 		score += deviceDetails.properties.limits.maxImageDimension2D;
 
-		VkFormatProperties formatProperties;
-
-		vkGetPhysicalDeviceFormatProperties( device,
-
-		#if defined( Rtt_OPENGLES ) // this parallels the capture logic in Rtt_Display.cpp
-			VK_FORMAT_R8G8B8A8_UNORM
-		#else
-			VK_FORMAT_B8G8R8A8_UNORM
-		#endif
-
-			, &formatProperties );
-
-		bool canBlitFromOptimalTiledImage = formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT;
-
-		vkGetPhysicalDeviceFormatProperties( device, VK_FORMAT_R8G8B8A8_UNORM, &formatProperties );
-
-		bool canBlitToLinearTiledImage = formatProperties.linearTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT;
-
-		if (canBlitFromOptimalTiledImage && canBlitToLinearTiledImage)
-		{
-			score += 50U;
-
-			deviceDetails.features.supportsBlit = true;
-		}
-
 		// other ideas: texture compression
 		// could make the rating adjustable in config.lua?
 
@@ -837,9 +1323,10 @@ MakeLogicalDevice( VkPhysicalDevice physicalDevice, const std::vector< uint32_t 
 
 	createDeviceInfo.pEnabledFeatures = &deviceFeatures;
 
-	const char * deviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+	// maintenance1 is what allows the negative viewport heights we flip with, cf. IsSuitableDevice()
+	const char * deviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_MAINTENANCE1_EXTENSION_NAME };
 
-	createDeviceInfo.enabledExtensionCount = 1U;
+	createDeviceInfo.enabledExtensionCount = sizeof( deviceExtensions ) / sizeof( deviceExtensions[0] );
 	createDeviceInfo.ppEnabledExtensionNames = deviceExtensions;
 
 	VkDevice device;
@@ -872,6 +1359,119 @@ CompilerThread(void * arg)
 	return NULL;
 }
 
+static VkSurfaceKHR
+CreateSurface( VkInstance instance, const VulkanSurfaceParams & params, const VkAllocationCallbacks * allocator )
+{
+	VkSurfaceKHR surface = VK_NULL_HANDLE;
+
+#if defined( _WIN32 )
+	VkWin32SurfaceCreateInfoKHR createSurfaceInfo = {};
+
+	createSurfaceInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
+	createSurfaceInfo.hwnd = params.fWindowHandle;
+	createSurfaceInfo.hinstance = params.fInstance;
+
+	bool ok = VK_SUCCESS == vkCreateWin32SurfaceKHR( instance, &createSurfaceInfo, allocator, &surface );
+#elif defined( __ANDROID__ )
+	VkAndroidSurfaceCreateInfoKHR createSurfaceInfo = {};
+
+	createSurfaceInfo.sType = VK_STRUCTURE_TYPE_ANDROID_SURFACE_CREATE_INFO_KHR;
+	createSurfaceInfo.window = params.fWindow;
+
+	bool ok = NULL != params.fWindow && VK_SUCCESS == vkCreateAndroidSurfaceKHR( instance, &createSurfaceInfo, allocator, &surface );
+#else
+	// n.b. these libraries create surfaces without an allocator, cf. SDL_Vulkan_CreateSurface()
+	Rtt_ASSERT( NULL == allocator );
+
+	bool ok = params.fCreateSurface( params.fUserData, instance, &surface );
+#endif
+
+	if (!ok)
+	{
+		Rtt_TRACE_SIM(( "ERROR: Failed to create window surface!" ));
+
+		return VK_NULL_HANDLE;
+	}
+
+	return surface;
+}
+
+void
+VulkanContext::DestroySurface()
+{
+	if (VK_NULL_HANDLE != fSurface)
+	{
+		if (VK_NULL_HANDLE != fDevice)
+		{
+			vkDeviceWaitIdle( fDevice );
+		}
+
+		if (fWillDestroySurface)
+		{
+			fWillDestroySurface();
+		}
+
+		vkDestroySurfaceKHR( fInstance, fSurface, fAllocator );
+
+		fSurface = VK_NULL_HANDLE;
+	}
+}
+
+bool
+VulkanContext::RecreateSurface( const VulkanSurfaceParams & params )
+{
+	DestroySurface();
+
+	VkSurfaceKHR surface = CreateSurface( fInstance, params, fAllocator );
+
+	if (VK_NULL_HANDLE != surface)
+	{
+		VkBool32 supported = VK_FALSE;
+
+		vkGetPhysicalDeviceSurfaceSupportKHR( fPhysicalDevice, fQueueFamilies.back(), surface, &supported ); // cf. Queues::GetFamilies()
+
+		if (supported)
+		{
+			fSurface = surface;
+		}
+
+		else
+		{
+			vkDestroySurfaceKHR( fInstance, surface, fAllocator );
+		}
+	}
+
+	return VK_NULL_HANDLE != fSurface;
+}
+
+U32
+VulkanContext::AcquireShadersID()
+{
+	if (fFreeShadersIDs.empty())
+	{
+		return fNextShadersID++;
+	}
+
+	U32 id = fFreeShadersIDs.back();
+
+	fFreeShadersIDs.pop_back();
+
+	return id;
+}
+
+void
+VulkanContext::ReleaseShadersID( U32 id )
+{
+	fReleasedShadersIDs.push_back( id );
+}
+
+void
+VulkanContext::RecycleShadersIDs()
+{
+	fFreeShadersIDs.insert( fFreeShadersIDs.end(), fReleasedShadersIDs.begin(), fReleasedShadersIDs.end() );
+	fReleasedShadersIDs.clear();
+}
+
 bool
 VulkanContext::PopulatePreSwapchainDetails( VulkanContext & context, const VulkanSurfaceParams & params )
 {
@@ -886,13 +1486,19 @@ VulkanContext::PopulatePreSwapchainDetails( VulkanContext & context, const Vulka
 
 	if (VulkanContext::VolkInitialize())
 	{
-		instance = MakeInstance( &appInfo,
-		
-	#ifdef _WIN32
-		VK_KHR_WIN32_SURFACE_EXTENSION_NAME
+		std::vector< const char * > surfaceExtensions;
+
+	#if defined( _WIN32 )
+		surfaceExtensions.push_back( VK_KHR_SURFACE_EXTENSION_NAME );
+		surfaceExtensions.push_back( VK_KHR_WIN32_SURFACE_EXTENSION_NAME );
+	#elif defined( __ANDROID__ )
+		surfaceExtensions.push_back( VK_KHR_SURFACE_EXTENSION_NAME );
+		surfaceExtensions.push_back( VK_KHR_ANDROID_SURFACE_EXTENSION_NAME );
+	#else
+		surfaceExtensions.assign( params.fInstanceExtensions, params.fInstanceExtensions + params.fInstanceExtensionCount );
 	#endif
 
-		, allocator, &messenger );
+		instance = MakeInstance( &appInfo, surfaceExtensions, allocator, &messenger );
 	}
 
 	bool ok = false;
@@ -906,23 +1512,16 @@ VulkanContext::PopulatePreSwapchainDetails( VulkanContext & context, const Vulka
 
 		VulkanContext::VolkLoadInstance( instance );
 
-	#ifdef _WIN32
-		VkWin32SurfaceCreateInfoKHR createSurfaceInfo = {};
+		VkSurfaceKHR surface = CreateSurface( instance, params, allocator );
 
-		createSurfaceInfo.sType = VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR;
-		createSurfaceInfo.hwnd = params.fWindowHandle;
-		createSurfaceInfo.hinstance = params.fInstance;
-
-		#define CREATE_VULKAN_SURFACE vkCreateWin32SurfaceKHR
-	#else
-		#error Non-Windows Vulkan context not implemented!
-	#endif
-
-		VkSurfaceKHR surface;
-
-		if (VK_SUCCESS == CREATE_VULKAN_SURFACE( instance, &createSurfaceInfo, allocator, &surface ))
+		if (VK_NULL_HANDLE != surface)
 		{
 			context.fSurface = surface;
+
+		#if !defined( _WIN32 ) && !defined( __ANDROID__ )
+			context.fGetWindowSize = params.fGetSize;
+			context.fWindowUserData = params.fUserData;
+		#endif
 
 			auto physicalDeviceData = ChoosePhysicalDevice( instance, surface );
 
@@ -977,20 +1576,41 @@ VulkanContext::PopulateSwapchainDetails( VulkanContext & context )
 	vkGetPhysicalDeviceSurfaceFormatsKHR( device, surface, &formatCount, formats.data() );
 	vkGetPhysicalDeviceSurfacePresentModesKHR( device, surface, &presentModeCount, presentModes.data() );
 
-	VkSurfaceFormatKHR format = formats.front();
-
-	for (const VkSurfaceFormatKHR & formatInfo : formats)
+	if (formats.empty())
 	{
-		if (VK_FORMAT_B8G8R8A8_UNORM == formatInfo.format) // TODO: use a rating system, in case not present?
-		{
-            format = formatInfo;
+		return false;
+	}
 
-			break;
-        }
+	// In order of preference. n.b. the usual one on desktop is missing from most mobile devices. The sRGB
+	// variants would be the wrong ones: the hardware would convert colors which are meant to be used as they are.
+	const VkFormat preferred[] = { VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_A8B8G8R8_UNORM_PACK32 };
+
+	VkSurfaceFormatKHR format = formats.front();
+	bool found = false;
+
+	if (VK_FORMAT_UNDEFINED == format.format) // no preference
+	{
+		format.format = VK_FORMAT_B8G8R8A8_UNORM;
+		found = true;
+	}
+
+	for (size_t i = 0; i < sizeof( preferred ) / sizeof( preferred[0] ) && !found; ++i)
+	{
+		for (const VkSurfaceFormatKHR & formatInfo : formats)
+		{
+			if (preferred[i] == formatInfo.format && VK_COLOR_SPACE_SRGB_NONLINEAR_KHR == formatInfo.colorSpace)
+			{
+				format = formatInfo;
+				found = true;
+
+				break;
+			}
+		}
 	}
 
 	VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
 
+#if !defined( __ANDROID__ ) // replacing frames that were never seen only costs battery there
 	for (const VkPresentModeKHR & presentMode : presentModes)
 	{
 		if (VK_PRESENT_MODE_MAILBOX_KHR == presentMode)
@@ -998,6 +1618,7 @@ VulkanContext::PopulateSwapchainDetails( VulkanContext & context )
 			mode = presentMode;
 		}
 	}
+#endif
 
 	SwapchainDetails & details = context.fSwapchainDetails;
 
@@ -1027,13 +1648,46 @@ VulkanContext::UpdateSwapchainDetails( VulkanContext & context )
 
 	details.fImageCount = imageCount;
     details.fExtent = capabilities.currentExtent;
-	details.fTransformFlagBits = capabilities.currentTransform;
+
+	if (0xFFFFFFFFU == details.fExtent.width) // up to us, e.g. on Wayland
+	{
+		int width = 0, height = 0;
+
+		if (context.fGetWindowSize)
+		{
+			context.fGetWindowSize( context.fWindowUserData, &width, &height );
+		}
+
+		details.fExtent.width = (std::min)( (std::max)( uint32_t( width ), capabilities.minImageExtent.width ), capabilities.maxImageExtent.width );
+		details.fExtent.height = (std::min)( (std::max)( uint32_t( height ), capabilities.minImageExtent.height ), capabilities.maxImageExtent.height );
+	}
+
+	// On a device held sideways the current transform is a rotation, and asking for that one would mean that our
+	// contents are rotated already. They are not, so leave it to the system.
+	// TODO: do it ourselves, this is a little cheaper on some devices: https://developer.android.com/games/optimize/vulkan-prerotation
+	details.fTransformFlagBits = (capabilities.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR) ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : capabilities.currentTransform;
+
+	const VkCompositeAlphaFlagBitsKHR alphaModes[] = {
+		VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR, VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR, VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR
+	};
+
+	details.fCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+
+	for (VkCompositeAlphaFlagBitsKHR alphaMode : alphaModes)
+	{
+		if (capabilities.supportedCompositeAlpha & alphaMode)
+		{
+			details.fCompositeAlpha = alphaMode;
+
+			break;
+		}
+	}
 }
 
 bool
 VulkanContext::VolkInitialize()
 {
-#ifdef Rtt_DEBUG
+#if !Rtt_VULKAN_USE_VOLK
 	return true;
 #else
 	return VK_SUCCESS == volkInitialize();
@@ -1043,7 +1697,7 @@ VulkanContext::VolkInitialize()
 void
 VulkanContext::VolkLoadInstance( VkInstance instance )
 {
-#ifndef Rtt_DEBUG
+#if Rtt_VULKAN_USE_VOLK
 	volkLoadInstance( instance );
 #endif
 }
@@ -1051,7 +1705,7 @@ VulkanContext::VolkLoadInstance( VkInstance instance )
 void
 VulkanContext::VolkLoadDevice( VkDevice device )
 {
-#ifndef Rtt_DEBUG
+#if Rtt_VULKAN_USE_VOLK
 	volkLoadDevice( device );
 #endif
 }

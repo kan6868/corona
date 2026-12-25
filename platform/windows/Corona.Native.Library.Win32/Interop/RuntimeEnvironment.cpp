@@ -20,6 +20,7 @@
 #include "Display\Rtt_Display.h"
 #include "Display\Rtt_Scene.h"
 #include "Display\Rtt_StageObject.h"
+#include "Renderer\Rtt_VulkanExports.h"
 #include "Interop\Storage\RegistryStoredPreferences.h"
 #include "Interop\Storage\SQLiteStoredPreferences.h"
 #include "Interop\UI\RenderSurfaceControl.h"
@@ -1369,6 +1370,7 @@ OperationResult RuntimeEnvironment::RunUsing(const RuntimeEnvironment::CreationS
 
 	if (fRenderSurfacePointer->IsUsingVulkanBackend())
 	{
+		Rtt::VulkanExports::SetCacheDirectory(fRenderSurfacePointer->GetBackendContext(), GetUtf8PathFor(Rtt::MPlatform::kSystemCachesDir));
 		fRuntimePointer->SetBackend("vulkanBackend", fRenderSurfacePointer->GetBackendContext());
 	}
 

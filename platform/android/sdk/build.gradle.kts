@@ -20,6 +20,15 @@ android {
                 }
             }
         }
+        // Include the Vulkan backend: gradlew -Psolar2dVulkan=true ...
+        // Apps still have to ask for it with android.backend = "wantVulkan" in build.settings.
+        if (project.findProperty("solar2dVulkan") == "true") {
+            externalNativeBuild {
+                cmake {
+                    arguments.add("-DSOLAR2D_VULKAN=ON")
+                }
+            }
+        }
     }
     sourceSets["main"].manifest.srcFile(file("AndroidManifest-New.xml"))
     sourceSets["main"].java.srcDirs(file("src"), file("../../../external/JNLua/src/main"), file("../../../plugins/network/android/src"))

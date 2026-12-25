@@ -134,14 +134,19 @@ namespace Rtt
 
 		virtual int GetMenuHeight() const { return 0; }
 
+		// NULL when rendering with OpenGL
+		void* GetVulkanContext() const { return fVulkanContext; }
+
 	protected:
 
+		bool InitVulkan();
 		virtual void SolarEvent(const SDL_Event& e) {}
 		bool DispathNativeObjectsEvent(const SDL_Event& e);
 
 		smart_ptr<SolarAppContext> fContext;
 		SDL_Window* fWindow;
 		SDL_GLContext fGLcontext;
+		void* fVulkanContext;
 
 		std::string fResourceDir;
 		Config fConfig;

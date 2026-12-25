@@ -61,6 +61,23 @@ ShaderComposite::~ShaderComposite()
 		}
 		fProxy->DetachUserdata(); // Notify proxy that object is invalid
 	}
+
+	// The inputs are let go of right after this. They render into textures of their own, and need to get at
+	// the paint to release those, cf. ~Shader(). Up to now only inputs seen from Lua knew about the root; the
+	// rest would leak. n.b. the outermost node is around until all of them are gone.
+	const Shader *root = IsOutermostTerminal() ? this : fRoot;
+	if ( root )
+	{
+		if ( fInput0.NotNull() )
+		{
+			fInput0->SetRoot( root );
+		}
+
+		if ( fInput1.NotNull() )
+		{
+			fInput1->SetRoot( root );
+		}
+	}
 }
 void ShaderComposite::Log(std::string preprend, bool last)
 {

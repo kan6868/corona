@@ -66,6 +66,11 @@ class JavaToNativeBridge
 		void UseJavaLuaErrorHandler();
 		void Render();
 		void ReinitializeRenderer();
+
+		// The Java side goes by these for its window when an app asks for Vulkan, on the rendering thread. When the
+		// first one returns false it uses OpenGL instead.
+		bool VulkanSurfaceCreated( JNIEnv *env, jobject surface );
+		void VulkanSurfaceDestroyed();
 		void Pause();
 		void Resume();
 		void DispatchEventInLua();
@@ -145,6 +150,8 @@ class JavaToNativeBridge
 		Rtt::TouchEvent *fMultitouchEventBuffer;
 		int fMultitouchEventCount;
 		jobject fCoronaRuntime;
+		void *fVulkanContext;
+		struct ANativeWindow *fVulkanWindow;
 		NativeToJavaBridge *fNativeToJavaBridge;
 
 		enum

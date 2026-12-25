@@ -45,7 +45,7 @@ P_UV vec2 get_voronoi_tc( in P_UV vec2 p,
 	P_UV vec2 n = floor(p * numTiles);
 	P_UV vec2 f = fract(p * numTiles);
 
-	P_RANDOM vec2 seed;
+	P_RANDOM vec2 seed = vec2( 0.0 );
 	highp float min_dist_squared = FLT_MAX;
 
 	for( int j=-1; j<=1; j++ )

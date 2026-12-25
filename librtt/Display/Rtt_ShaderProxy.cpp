@@ -22,6 +22,12 @@ ShaderProxy::ShaderProxy()
 ShaderProxy::~ShaderProxy()
 {
 	Rtt_ASSERT(fInputShader.NotNull());
+
+	// Pass it on, cf. ~ShaderComposite()
+	if (fRoot && fInputShader.NotNull())
+	{
+		fInputShader->SetRoot( fRoot );
+	}
 }
 void
 ShaderProxy::SetShader(SharedPtr<Shader> inputShader)

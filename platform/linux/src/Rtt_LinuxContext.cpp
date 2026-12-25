@@ -36,6 +36,9 @@
 #include <utility>		// for pairs
 #include "lua.h"
 #include "lauxlib.h"
+#ifdef Rtt_VULKAN
+	#include "Renderer/Rtt_VulkanExports.h"
+#endif
 
 using namespace Rtt;
 using namespace std;
@@ -136,6 +139,14 @@ namespace Rtt
 		fPlatform = new LinuxPlatform(fPathToApp.c_str(), documentsDir.c_str(), temporaryDir.c_str(), cachesDir.c_str(), systemCachesDir.c_str(), skinDir.c_str(), GetStartupPath(NULL));
 		fRuntime = new LinuxRuntime(*fPlatform, NULL);
 		fRuntime->SetDelegate(fRuntimeDelegate);
+
+		if (app->GetVulkanContext())
+		{
+#ifdef Rtt_VULKAN
+			VulkanExports::SetCacheDirectory(app->GetVulkanContext(), systemCachesDir.c_str());
+#endif
+			fRuntime->SetBackend("vulkanBackend", app->GetVulkanContext());
+		}
 
 		if (app->IsRunningOnSimulator())
 		{
@@ -443,7 +454,10 @@ namespace Rtt
 	{
 		app->RenderGUI();
 		fRuntime->GetDisplay().Invalidate();
-		SDL_GL_SwapWindow(fWindow);
+		if (!app->GetVulkanContext()) // presents by itself
+		{
+			SDL_GL_SwapWindow(fWindow);
+		}
 	}
 
 	void SolarAppContext::Pause()

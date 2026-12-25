@@ -70,3 +70,13 @@ cd ~/corona/build
 ```
 
 Then the app can be built for Android by menu option File > Build > Android
+
+## Vulkan
+
+The Vulkan backend is left out unless asked for. It needs `libvulkan-dev` and `libshaderc-dev`:
+
+```bash
+cmake -DSOLAR2D_VULKAN=ON ...
+```
+
+An app still renders with OpenGL unless its `config.lua` has `application.backend = "wantVulkan"` (falls back to OpenGL) or `"requireVulkan"`. The Simulator always uses OpenGL. Native text fields, web views and the activity indicator are not drawn with Vulkan yet.

@@ -56,8 +56,8 @@ class VulkanCommandBuffer : public CommandBuffer
 		typedef VulkanCommandBuffer Self;
 
 	public:
-		virtual bool HasFramebufferBlit( bool * canScale ) const { Rtt_ASSERT_NOT_IMPLEMENTED(); return false; }
-		virtual void GetVertexAttributes( VertexAttributeSupport & support ) const { Rtt_ASSERT_NOT_IMPLEMENTED(); }
+		virtual bool HasFramebufferBlit( bool * canScale ) const;
+		virtual void GetVertexAttributes( VertexAttributeSupport & support ) const;
 
 	public:
 		VulkanCommandBuffer( Rtt_Allocator* allocator, VulkanRenderer & renderer );
@@ -72,18 +72,19 @@ class VulkanCommandBuffer : public CommandBuffer
 		void PushFrameBufferObject( FrameBufferObject * fbo );
 
 		void EmitProgram( Program* program, Program::Version version );
+		void UpdateContentSize();
 
 	public:
 		// Generate the appropriate buffered Vulkan commands to accomplish the
 		// specified state changes.
 		virtual void BindFrameBufferObject( FrameBufferObject* fbo, bool asDrawBuffer );
-		virtual void CaptureRect( FrameBufferObject* fbo, Texture& texture, const Rect& rect, const Rect& rawRect ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
+		virtual void CaptureRect( FrameBufferObject* fbo, Texture& texture, const Rect& rect, const Rect& rawRect );
 		virtual void BindGeometry( Geometry* geometry );
 		virtual void BindTexture( Texture* texture, U32 unit );
 		virtual void BindUniform( Uniform* uniform, U32 unit );
 		virtual void BindProgram( Program* program, Program::Version version );
-        virtual void BindInstancing( U32 count, Geometry::Vertex* instanceData ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
-        virtual void BindVertexFormat( FormatExtensionList* extensionList, U16 fullCount, U16 vertexSize, U32 offset ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
+        virtual void BindInstancing( U32 count, Geometry::Vertex* instanceData );
+        virtual void BindVertexFormat( FormatExtensionList* extensionList, U16 fullCount, U16 vertexSize, U32 offset );
 		virtual void SetBlendEnabled( bool enabled );
 		virtual void SetBlendFunction( const BlendMode& mode );
 		virtual void SetBlendEquation( RenderTypes::BlendEquation mode );
@@ -91,19 +92,19 @@ class VulkanCommandBuffer : public CommandBuffer
 		virtual void SetScissorEnabled( bool enabled );
 		virtual void SetScissorRegion( int x, int y, int width, int height );
 		virtual void SetMultisampleEnabled( bool enabled );
-        virtual void ClearDepth( Real depth ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
-        virtual void ClearStencil( U32 stencil ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
+        virtual void ClearDepth( Real depth );
+        virtual void ClearStencil( U32 stencil );
 		virtual void Clear( Real r, Real g, Real b, Real a );
 		virtual void Draw( U32 offset, U32 count, Geometry::PrimitiveType type );
 		virtual void DrawIndexed( U32 offset, U32 count, Geometry::PrimitiveType type );
 		virtual S32 GetCachedParam( CommandBuffer::QueryableParams param );
 		
-		virtual void AddCommand( const CoronaCommand * command ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
-        virtual void IssueCommand( U16 id, const void * data, U32 size ) { Rtt_ASSERT_NOT_IMPLEMENTED(); }
+		virtual void AddCommand( const CoronaCommand * command );
+        virtual void IssueCommand( U16 id, const void * data, U32 size );
 
-        virtual const unsigned char * GetBaseAddress() const { Rtt_ASSERT_NOT_IMPLEMENTED(); return NULL; }
+        virtual const unsigned char * GetBaseAddress() const { return NULL; }
     
-        virtual bool WriteNamedUniform( const char * uniformName, const void * data, unsigned int size ) { Rtt_ASSERT_NOT_IMPLEMENTED(); return false; }
+        virtual bool WriteNamedUniform( const char * uniformName, const void * data, unsigned int size );
 		
 		virtual void WillRender();
 
@@ -112,10 +113,7 @@ class VulkanCommandBuffer : public CommandBuffer
 	
 	private:	
 		struct PushConstantState : public VulkanPushConstants {
-			PushConstantState()
-			{
-				Reset();
-			}
+			PushConstantState();
 
 			void Reset();
 			void Write( U32 offset, const void * src, size_t size );
@@ -137,7 +135,7 @@ class VulkanCommandBuffer : public CommandBuffer
 		
 		void BeginFrame();
 		void ClearExecuteResult() { fExecuteResult = VK_SUCCESS; }
-		bool PrepareDraw( VkCommandBuffer commandBuffer, VkPrimitiveTopology topology, std::vector< VkDescriptorImageInfo > & imageInfo, PushConstantState & pushConstants, U32 stages );
+		bool PrepareDraw( VkCommandBuffer commandBuffer, VkPrimitiveTopology topology, std::vector< VkDescriptorImageInfo > & imageInfo, PushConstantState & pushConstants );
 
 	public:
 		VkDescriptorSet AddTextureSet( const std::vector< VkDescriptorImageInfo > & imageInfo );
@@ -167,10 +165,11 @@ class VulkanCommandBuffer : public CommandBuffer
 		};
 
 		void ApplyUniforms( GPUResource* resource );
+		void ResetAppliedUniforms();
 		void ApplyPushConstant( Uniform * uniform, size_t offset, const size_t * translationOffset, VulkanProgram * program = NULL, U32 index = ~0U );
 		void ApplyUniform( VulkanProgram & vulkanProgram, U32 index );
 		void WriteUniform( Uniform* uniform );
-		U8 * PointToUniform( U32 index, size_t offset );
+		void WriteToUniform( U32 index, size_t offset, const void * value, size_t size );
 
 		BufferDescriptor & Buffer( U32 index );
 		BufferDescriptor & BufferForIndex( U32 index );
@@ -189,6 +188,9 @@ class VulkanCommandBuffer : public CommandBuffer
 		S32 fCachedQuery[kNumQueryableParams];
 		VulkanRenderer & fRenderer;
 		Uniform fContentSize;
+		int fViewportWidth;
+		int fViewportHeight;
+		bool fIsCapture;
 
 		// non-owned, retained only for frame:
 		FrameResources * fFrameResources;
@@ -216,9 +218,15 @@ class VulkanCommandBuffer : public CommandBuffer
 		std::vector< FBONode > fFBOStack;
 		std::vector< OffscreenNode > fOffscreenSequence;
 		Geometry * fCurrentGeometry;
+		U32 fBaseVertex; // where draws count from in the current geometry, cf. BindVertexFormat()
 		Texture * fCurrentTextures[kNumTextures];
 //		dynamic uniform buffers - as a list?
 		VkResult fExecuteResult;
+
+		// what the stream being recorded has already applied:
+		VulkanProgram * fAppliedProgram;
+		Program::Version fAppliedVersion;
+		U32 fAppliedTimestamps[Uniform::kNumBuiltInVariables];
 };
 
 // ----------------------------------------------------------------------------

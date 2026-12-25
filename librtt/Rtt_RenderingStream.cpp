@@ -418,6 +418,18 @@ RenderingStream::SetScaleMode( Display::ScaleMode mode, Rtt_Real screenWidth, Rt
 	UpdateContentScale( screenWidth, screenHeight );
 }
 
+#ifdef Rtt_DEBUG
+// The rendered content size is a whole number of content units, cf. GPUStream::Reshape(). So what gets calculated from
+// it can be off by as much as one such unit, e.g. 2363 rather than 2364 pixels for 960 units on a Pixel 10 Pro Fold.
+static bool
+IsWithinOneContentUnit( S32 result, S32 expected, Rtt_Real scale )
+{
+	S32 delta = result < expected ? expected - result : result - expected;
+
+	return Rtt_RealMul( Rtt_IntToReal( delta - 1 ), scale ) <= Rtt_REAL_1;
+}
+#endif
+
 // Gets the width of the screen.
 S32
 RenderingStream::ScreenWidth() const
@@ -427,7 +439,7 @@ RenderingStream::ScreenWidth() const
 	S32 result = Rtt_RealToInt(Rtt_RealDiv(Rtt_IntToReal(ContentWidth()) + margins, GetSx()) + Rtt_REAL_HALF);
 
 	// TODO: Does this account for Alignment? Let's assert for now:
-	Rtt_ASSERT( DeviceWidth() == result );
+	Rtt_ASSERT( IsWithinOneContentUnit( result, DeviceWidth(), GetSx() ) );
 
 	return result;
 }
@@ -440,7 +452,7 @@ RenderingStream::ScreenHeight() const
 	Rtt_Real margins = Rtt_RealMul(Rtt_IntToReal(2), originOffset);
 	S32 result = Rtt_RealToInt(Rtt_RealDiv(Rtt_IntToReal(ContentHeight()) + margins, GetSy()) + Rtt_REAL_HALF);
 	// TODO: Does this account for Alignment? Let's assert for now:
-	Rtt_ASSERT( DeviceHeight() == result );
+	Rtt_ASSERT( IsWithinOneContentUnit( result, DeviceHeight(), GetSy() ) );
 
 	return result;
 }

@@ -229,8 +229,8 @@ namespace Rtt
 		{
 			Rtt_ASSERT(fFormat == kRGBA || fFormat == kRGB);
 
-			// convert to grayscale
-			int size = fHeight * fWidth;
+			// convert to grayscale, in all channels: textures are always RGBA here, cf. PlatformBitmapTexture::ConvertFormat()
+			int size = fHeight * fWidth * 4;
 			U8 *newData = (U8 *)Rtt_MALLOC(&context, size);
 			U8 *src = fData;
 			U8 *dst = newData;
@@ -239,7 +239,8 @@ namespace Rtt
 			{
 				for (int x = 0; x < fWidth; x++)
 				{
-					*dst++ = (U8)(0.30f * src[0] + 0.59f * src[1] + 0.11f * src[2]);
+					memset(dst, (U8)(0.30f * src[0] + 0.59f * src[1] + 0.11f * src[2]), 4);
+					dst += 4;
 					src += (fFormat == kRGBA) ? 4 : 3;
 				}
 			}

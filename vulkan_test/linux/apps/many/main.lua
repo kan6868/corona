@@ -1,0 +1,5 @@
+-- thousands of draws which cannot be batched: texture switches, uniforms, container masks
+local f = { "a.png", "b.png", "sheet.png", "n.png" }
+graphics.defineEffect{ category = "filter", group = "t", name = "u", uniformData = { { name = "c", type = "vec4", index = 0, default = { 1, 1, 1, 1 } }, { name = "m", type = "mat4", index = 1, default = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 } }, { name = "k", type = "mat4", index = 2, default = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 } } }, fragment = "uniform P_COLOR vec4 u_UserData0; uniform P_DEFAULT mat4 u_UserData1; uniform P_DEFAULT mat4 u_UserData2; P_COLOR vec4 FragmentKernel( P_UV vec2 uv ) { return CoronaColorScale( u_UserData1 * u_UserData2 * u_UserData0 * texture2D( CoronaSampler0, uv ) ); }" }
+for i = 0, 5999 do local o = display.newImageRect( f[i % 4 + 1], 9, 9 ); o.x, o.y = ( i % 64 ) * 10 + 5.23, math.floor( i / 64 ) * 10 + 5.31; if i % 3 == 0 then o.fill.effect = "filter.t.u"; o.fill.effect.c = { i / 6000, 1 - i / 6000, 0.5, 1 } end end
+local n = 0; Runtime:addEventListener( "enterFrame", function() n = n + 1; if n > 12 then os.exit( 0 ) end end )

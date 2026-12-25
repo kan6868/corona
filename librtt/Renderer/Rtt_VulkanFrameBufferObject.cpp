@@ -306,12 +306,24 @@ VulkanFrameBufferObject::Update( CPUResource* resource )
 			fImageViews.push_back( swapchainView );
 		}
 
+		// We wait for the image to become available right before writing to it, cf. VulkanCommandBuffer::Execute().
+		// Without this, the transition from its previous layout could happen earlier still.
+		VkSubpassDependency acquireDependency = {};
+
+		acquireDependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+		acquireDependency.dstSubpass = 0;
+		acquireDependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		acquireDependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		acquireDependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+		builder.AddSubpassDependency( acquireDependency );
+
 		finalResultOptions.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	}
 	
 	else
 	{
-		fImageViews.push_back( vulkanTexture->GetImageView() );
+		fImageViews.push_back( vulkanTexture->GetAttachmentView() );
 
 		VkSubpassDependency srcDependency;
 
@@ -345,7 +357,9 @@ VulkanFrameBufferObject::Update( CPUResource* resource )
 
 	builder.AddColorAttachment( format, finalResultOptions );
 
-	size_t passCount = fbo->GetMustClear() ? 1 : 2;
+	// Offscreen passes begin with either a clear or what is there already, cf. Bind(). The latter also happens to
+	// framebuffers that say they must clear, e.g. canvas textures that accumulate.
+	size_t passCount = isSwapchain ? 1 : 2;
 
 	if (!isSwapchain)
 	{
@@ -478,25 +492,35 @@ void
 VulkanFrameBufferObject::CleanUpImageData()
 {
 	auto ci = fRenderer.GetContext()->GetCommonInfo();
+	std::vector< VkFramebuffer > framebuffers( fFramebuffers );
+	std::vector< VkImageView > imageViews( fImageViews );
+	std::vector< VkImage > images( fImages );
+	std::vector< VkDeviceMemory > memories( fMemory );
 
-	for (VkFramebuffer framebuffer : fFramebuffers)
+	if (!framebuffers.empty() || !imageViews.empty() || !images.empty() || !memories.empty())
 	{
-		vkDestroyFramebuffer( ci.device, framebuffer, ci.allocator );
-	}
+		ci.context->Discard( [ci, framebuffers, imageViews, images, memories]()
+		{
+			for (VkFramebuffer framebuffer : framebuffers)
+			{
+				vkDestroyFramebuffer( ci.device, framebuffer, ci.allocator );
+			}
 
-	for (VkImageView view : fImageViews)
-	{
-		vkDestroyImageView( ci.device, view, ci.allocator );
-	}
+			for (VkImageView view : imageViews)
+			{
+				vkDestroyImageView( ci.device, view, ci.allocator );
+			}
 
-	for (VkImage image : fImages)
-	{
-		vkDestroyImage( ci.device, image, ci.allocator );
-	}
+			for (VkImage image : images)
+			{
+				vkDestroyImage( ci.device, image, ci.allocator );
+			}
 
-	for (VkDeviceMemory memory : fMemory)
-	{
-		vkFreeMemory( ci.device, memory, ci.allocator );
+			for (VkDeviceMemory memory : memories)
+			{
+				vkFreeMemory( ci.device, memory, ci.allocator );
+			}
+		} );
 	}
 
 	fFramebuffers.clear();

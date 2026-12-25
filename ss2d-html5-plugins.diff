@@ -1,0 +1,3779 @@
+diff --git a/platform/android/ndk/lua_to_native.sh b/platform/android/ndk/lua_to_native.sh
+index a67768f..0cb3cad 100755
+--- a/platform/android/ndk/lua_to_native.sh
++++ b/platform/android/ndk/lua_to_native.sh
+@@ -63,10 +63,14 @@ then
+ 	echo "Compiling $SRC_PATH to $DST_DIR/$SRCNAME.cpp"
+ 	pushd "$path/../../../bin" > /dev/null
+ 
++	# Directory holding the lua/luac that can run on this machine. Defaults to the macOS binaries.
++	# Set SOLAR2D_HOST_LUA_DIR to an absolute path to build on another OS.
++	HOST_LUA_DIR="${SOLAR2D_HOST_LUA_DIR:-mac}"
++
+ 	LU_PATH=$TEMP_DIR/$SRCNAME.lu
+-	mac/lua rcc.lua -c mac -O$LUA_BUILD_TYPE -o "$LU_PATH" "$SRC_PATH"
++	"$HOST_LUA_DIR/lua" rcc.lua -c "$HOST_LUA_DIR" -O$LUA_BUILD_TYPE -o "$LU_PATH" "$SRC_PATH"
+ 
+-	mac/lua -epackage.path="[[mac/loop/?.lua]]" mac/loop/precompiler.constant.lua -d "$DST_DIR" -o "$SRCNAME" -l "$LU_PATH" -n -m "$MODULE_NAME" "$SRCNAME"
++	"$HOST_LUA_DIR/lua" -epackage.path="[[../external/loop-2.3-beta/lua/?.lua]]" ../external/loop-2.3-beta/lua/precompiler.constant.lua -d "$DST_DIR" -o "$SRCNAME" -l "$LU_PATH" -n -m "$MODULE_NAME" "$SRCNAME"
+ 
+ 	popd > /dev/null
+ 
+diff --git a/platform/emscripten/.gitattributes b/platform/emscripten/.gitattributes
+new file mode 100644
+index 0000000..54c2f32
+--- /dev/null
++++ b/platform/emscripten/.gitattributes
+@@ -0,0 +1,7 @@
++# Run by shells, make and python on every OS, including WSL on a Windows checkout
++*.sh eol=lf
++*.make eol=lf
++*.py eol=lf
++Makefile eol=lf
++plugin/*.txt eol=lf
++*.bat eol=crlf
+diff --git a/platform/emscripten/.gitignore b/platform/emscripten/.gitignore
+index addbde9..4e92b8c 100644
+--- a/platform/emscripten/.gitignore
++++ b/platform/emscripten/.gitignore
+@@ -78,3 +78,5 @@ plugins/ads-inmobi/android/proguard-project\.txt
+ plugins/ads-inmobi/android/project\.properties
+ 
+ gmake/obj/
++
++__pycache__/
+diff --git a/platform/emscripten/README.md b/platform/emscripten/README.md
+index a77dc40..35cd54b 100644
+--- a/platform/emscripten/README.md
++++ b/platform/emscripten/README.md
+@@ -18,6 +18,14 @@ cd gmake
+ ```
+ See script for details
+ 
++Works on macOS and Linux. Outside of macOS a C compiler for the host is needed too.
++- `-nc` keeps object files from the previous build
++- `-np` skips the engine for apps with C/C++ plugins, for a faster build
++- `-d` makes debug build
++
++## C/C++ plugins
++See [plugin/README.md](plugin/README.md)
++
+ ## Troubleshooting
+ 
+ - most issues can be fixed with adding/removing files in `rtt.gmake`
+diff --git a/platform/emscripten/Rtt_EmscriptenCPluginLoader.cpp b/platform/emscripten/Rtt_EmscriptenCPluginLoader.cpp
+index f61dbc7..fd0f9c6 100644
+--- a/platform/emscripten/Rtt_EmscriptenCPluginLoader.cpp
++++ b/platform/emscripten/Rtt_EmscriptenCPluginLoader.cpp
+@@ -14,6 +14,20 @@
+ #if defined(EMSCRIPTEN)
+ 
+ #include "emscripten/emscripten.h"
++#include <stdlib.h>
++
++extern "C"
++{
++	// Implemented in Rtt_EmscriptenCPluginLoader.js
++	extern int jsCPluginPreload(void (*onReady)());
++	extern int jsCPluginFind(const char* symbol);
++	extern char* jsCPluginGetError(const char* name);
++}
++
++bool Rtt::EmscriptenCPluginLoader::Preload(void (*onReady)())
++{
++	return jsCPluginPreload(onReady) != 0;
++}
+ 
+ int Rtt::EmscriptenCPluginLoader::LualoadCInvoker(lua_State *L)
+ {
+@@ -42,11 +56,31 @@ int Rtt::EmscriptenCPluginLoader::Loader(lua_State *L)
+ 		lua_pushcfunction(L, &EmscriptenCPluginLoader::LualoadCInvoker);
+ 		return 1;
+ 	}
+-	lua_pushnil(L);
++
++	// Not linked into the engine. Look into the side modules packaged with the app.
++	const char* symbol = lua_pushfstring(L, "luaopen_%s", packageName);
++	lua_CFunction open = (lua_CFunction) jsCPluginFind(symbol);
++	if(open)
++	{
++		lua_pushcfunction(L, open);
++		return 1;
++	}
++
++	char* error = jsCPluginGetError(packageName);
++	if(error)
++	{
++		lua_pushfstring(L, "\n\tfailed to load C plugin %s", error);
++		free(error);
++	}
++	else
++	{
++		lua_pushfstring(L, "\n\tno C plugin with '%s'", symbol);
++	}
+ 	return 1;
+ }
+ 
+ #else
++bool Rtt::EmscriptenCPluginLoader::Preload(void (*onReady)()) { return false; }
+ int Rtt::EmscriptenCPluginLoader::Loader(lua_State *L) { return 0; }
+ int Rtt::EmscriptenCPluginLoader::LualoadCInvoker(lua_State *L) { return 0; }
+ #endif
+diff --git a/platform/emscripten/Rtt_EmscriptenCPluginLoader.h b/platform/emscripten/Rtt_EmscriptenCPluginLoader.h
+index dfa582e..945f266 100644
+--- a/platform/emscripten/Rtt_EmscriptenCPluginLoader.h
++++ b/platform/emscripten/Rtt_EmscriptenCPluginLoader.h
+@@ -18,6 +18,10 @@ namespace Rtt
+ 	class EmscriptenCPluginLoader
+ 	{
+ 		public:
++			/// Compiles C/C++ plugins packaged with the app as WebAssembly side modules.
++			/// Returns true if there are any. In this case "onReady" is called later, when all of them are loaded.
++			/// Returns false if there is nothing to wait for, and "onReady" will not be called.
++			static bool Preload(void (*onReady)());
+ 			static int Loader(lua_State *L);
+ 		private:
+ 			static int LualoadCInvoker(lua_State *L);
+diff --git a/platform/emscripten/Rtt_EmscriptenCPluginLoader.js b/platform/emscripten/Rtt_EmscriptenCPluginLoader.js
+new file mode 100644
+index 0000000..c3cbb85
+--- /dev/null
++++ b/platform/emscripten/Rtt_EmscriptenCPluginLoader.js
+@@ -0,0 +1,184 @@
++//////////////////////////////////////////////////////////////////////////////
++//
++// This file is part of the Corona game engine.
++// For overview and more information on licensing please refer to README.md 
++// Home page: https://github.com/coronalabs/corona
++// Contact: support@coronalabs.com
++//
++//////////////////////////////////////////////////////////////////////////////
++
++// Loads C/C++ plugins packaged with the app as WebAssembly side modules ("plugin_name.wasm").
++//
++// Browsers only compile small modules synchronously on the main thread, while Lua's require() is synchronous.
++// So all the side modules are compiled and linked before main.lua starts, and require() only has to look up
++// "luaopen_plugin_name" afterwards.
++//
++// This needs an engine linked with MAIN_MODULE (see gmake/build_app.sh). In the regular engine
++// these functions do nothing.
++
++var cPluginLibrary =
++{
++	$CoronaCPlugins: {
++		opens: {},		// "luaopen_plugin_name" -> function pointer
++		errors: {},		// "plugin_name" -> why the module could not be loaded
++	},
++
++#if MAIN_MODULE
++	// A side module starts with a custom section called "dylink" or "dylink.0", depending on the Emscripten version
++	$CoronaCPluginIsSideModule: function (bytes) {
++		var header = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x00];
++		for (var i = 0; i < header.length; i++) {
++			if (bytes[i] !== header[i]) return false;
++		}
++		var offset = header.length;
++		while (bytes[offset++] & 0x80);		// skip section size
++		var name = '';
++		for (var i = 1; i <= 6; i++) {
++			name += String.fromCharCode(bytes[offset + i]);
++		}
++		return name === 'dylink';
++	},
++
++	$CoronaCPluginFindFiles__deps: ['$FS', '$CoronaCPluginIsSideModule'],
++	$CoronaCPluginFindFiles: function () {
++		var result = [];
++		var skip = ['/dev', '/proc', '/home', '/tmp'];
++		(function walk(node, path) {
++			Object.keys(node.contents).sort().forEach(function (name) {
++				var child = node.contents[name];
++				var childPath = path + '/' + name;
++				if (FS.isDir(child.mode)) {
++					// other file systems (IDBFS) are mounted on top of a directory and are never part of the app
++					if (!child.mounted && skip.indexOf(childPath) < 0) walk(child, childPath);
++				}
++				else if (/\.wasm$/.test(name) && CoronaCPluginIsSideModule(FS.readFile(childPath))) {
++					result.push(childPath);
++				}
++			});
++		})(FS.root, '');
++		return result;
++	},
++
++	// Replaces the function Emscripten uses to allocate global variables of side modules. The original in 2.0.34 doesn't
++	// clear the memory if the runtime is already initialized, so "static int x;" started with garbage.
++	$getMemory__deps: ['$zeroMemory', 'malloc'],
++	$getMemory: function (size) {
++		var address = _malloc(size);
++		if (!address) throw new Error('not enough memory');
++		zeroMemory(address, size);
++		return address;
++	},
++
++	// Names of everything the module needs but neither the engine nor the module itself has.
++	// Without this check a missing function would only show up as a crash when it is called.
++	$CoronaCPluginMissingSymbols: function (module) {
++		var own = {};
++		WebAssembly.Module.exports(module).forEach(function (e) { own[e.name] = true; });
++		function engineHas(name) {
++			if (/^__cxa_find_matching_catch_/.test(name)) {
++				// One JavaScript function, the number is the count of its arguments
++				asmLibraryArg[name] = asmLibraryArg[name] || Module['___cxa_find_matching_catch'];
++			}
++			if (/^_Z/.test(name)) return false;		// internal C++ functions, different in every build
++			return asmLibraryArg[name] || Module['_' + name] || /^invoke_/.test(name);
++		}
++		var missing = {};
++		WebAssembly.Module.imports(module).forEach(function (i) {
++			var isAddress = i.module.indexOf('GOT.') === 0;
++			if (i.kind !== 'function' && !isAddress) return;		// memory, table and base addresses
++			if (!own[i.name] && !engineHas(i.name)) missing[i.name] = true;
++		});
++		return Object.keys(missing);
++	},
++
++	jsCPluginPreload__deps: ['$CoronaCPlugins', '$CoronaCPluginFindFiles', '$CoronaCPluginMissingSymbols', '$CoronaCPluginJSFunctions', '$FS', '$LDSO', '$loadDynamicLibrary', '$callUserCallback'],
++	jsCPluginPreload: function (onReady) {
++		var files = CoronaCPluginFindFiles();
++		if (files.length === 0) {
++			return 0;
++		}
++
++		CoronaCPluginJSFunctions();
++
++		// Let plugins import functions of the engine directly. Otherwise every call goes through JavaScript wrappers,
++		// and taking an address of such function fails.
++		Object.keys(Module['asm']).forEach(function (name) {
++			var value = Module['asm'][name];
++			if (typeof value === 'function' && !asmLibraryArg[name] && !/^(orig\$)?_Z/.test(name)) asmLibraryArg[name] = value;
++		});
++
++		function load(path) {
++			return WebAssembly.compile(FS.readFile(path)).then(function (module) {
++				var missing = CoronaCPluginMissingSymbols(module);
++				if (missing.length > 0) {
++					throw new Error('the engine does not provide: ' + missing.join(', '));
++				}
++				// Symbols stay local to the plugin, so that plugins can not clash with each other
++				return loadDynamicLibrary(path, { loadAsync: true, global: false, nodelete: true, fs: FS });
++			}).then(function () {
++				var exports = LDSO.loadedLibsByName[path].module;
++				Object.keys(exports).forEach(function (name) {
++					if (/^luaopen_/.test(name) && !CoronaCPlugins.opens[name]) {
++						CoronaCPlugins.opens[name] = addFunction(exports[name], 'ii');
++					}
++					// Helpers to call functions with 64 bit arguments from JavaScript, needed for C++ exceptions
++					if (/^dynCall_/.test(name) && !Module[name]) {
++						Module[name] = exports[name];
++					}
++				});
++			}).catch(function (e) {
++				var name = path.substring(1).replace(/\.wasm$/, '').replace(/\//g, '_');
++				CoronaCPlugins.errors[name] = path + ': ' + (e.message || e);
++				err('WARNING: failed to load plugin ' + CoronaCPlugins.errors[name]);
++			});
++		}
++
++		// One after another, to have the same result no matter how long each of them takes to compile
++		files.reduce(function (chain, path) {
++			return chain.then(function () { return load(path); });
++		}, Promise.resolve()).then(function () {
++			callUserCallback(function () { {{{ makeDynCall('v', 'onReady') }}}(); });
++		});
++		return 1;
++	},
++#else
++	jsCPluginPreload: function (onReady) {
++		return 0;
++	},
++#endif
++
++	// Returns function pointer or 0
++	jsCPluginFind__deps: ['$CoronaCPlugins'],
++	jsCPluginFind: function (symbol) {
++		return CoronaCPlugins.opens[UTF8ToString(symbol)] || 0;
++	},
++
++	// Returns malloc'ed string or 0
++	jsCPluginGetError__deps: ['$CoronaCPlugins', 'malloc'],
++	jsCPluginGetError: function (name) {
++		var error = CoronaCPlugins.errors[UTF8ToString(name)];
++		if (!error) return 0;
++		var size = lengthBytesUTF8(error) + 1;
++		var str = _malloc(size);
++		stringToUTF8(error, str, size);
++		return str;
++	},
++};
++
++#if MAIN_MODULE
++// JavaScript library functions the engine itself doesn't call have to be published for plugins explicitly
++(function () {
++	var names = Object.keys(LibraryManager.library).filter(function (name) {
++		if (/__(deps|sig|asm|proxy|postset|import|internal|docs|noleakcheck|unimplemented)$/.test(name)) return false;		// attributes of functions
++		return /^gl[A-Z]/.test(name)
++			|| /^(__cxa_|__resumeException$|llvm_eh_typeid_for$)/.test(name)
++			|| /^emscripten_(run_script(_int|_string)?|get_now|random)$/.test(name);
++	});
++	cPluginLibrary.$CoronaCPluginJSFunctions__deps = names;
++	cPluginLibrary.$CoronaCPluginJSFunctions = '=function () {\n' + names.map(function (name) {
++		return "if (!Module['_" + name + "']) Module['_" + name + "'] = _" + name + ";\n";
++	}).join('') + '}';
++})();
++#endif
++
++mergeInto(LibraryManager.library, cPluginLibrary);
+diff --git a/platform/emscripten/gmake/Box2D.make b/platform/emscripten/gmake/Box2D.make
+index d8183b3..22e9fe9 100644
+--- a/platform/emscripten/gmake/Box2D.make
++++ b/platform/emscripten/gmake/Box2D.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/Box2D
++  OBJDIR     = $(OBJROOT)/Debug/Box2D
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libBox2D.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
+   INCLUDES  += -I../../../external/Box2D
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/Box2D
++  OBJDIR     = $(OBJROOT)/Release/Box2D
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libBox2D.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/Box2D
+diff --git a/platform/emscripten/gmake/Renderer.make b/platform/emscripten/gmake/Renderer.make
+index 18a0a5b..4c09f25 100644
+--- a/platform/emscripten/gmake/Renderer.make
++++ b/platform/emscripten/gmake/Renderer.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/Renderer
++  OBJDIR     = $(OBJROOT)/Debug/Renderer
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libRenderer.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../system/include
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/Renderer
++  OBJDIR     = $(OBJROOT)/Release/Renderer
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libRenderer.a
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../system/include
+diff --git a/platform/emscripten/gmake/build_app.sh b/platform/emscripten/gmake/build_app.sh
+index 4d3c47a..9723261 100755
+--- a/platform/emscripten/gmake/build_app.sh
++++ b/platform/emscripten/gmake/build_app.sh
+@@ -1,4 +1,7 @@
+-#!/bin/sh
++#!/bin/bash
++
++# print "\t" as tab, the same way /bin/sh does on macOS
++shopt -s xpg_echo
+ 
+ path=$(dirname "$0")
+ CORONA_PROJECT_DIR=$1
+@@ -14,6 +17,8 @@ BIN_DIR=$path/../../../bin/mac
+ usage() {
+ 	echo ""
+ 	echo "USAGE: $0 CORONA_PROJECT_DIR [OUTPUT_HTML [CONFIG]]"
++	echo ""
++	echo "Set SOLAR2D_PLUGIN_ENGINE=1 to build the engine that can load C/C++ plugins (see ../plugin/README.md)"
+ 	exit 255
+ }
+ 
+@@ -67,6 +72,20 @@ then
+ fi
+ echo "\t Configuration = '$CONFIG'"
+ 
++# The engine able to load C/C++ plugins at run time has to be compiled as position independent code,
++# so its object files are kept separately.
++OBJROOT=obj
++MAKE_CFLAGS=
++if [ -n "$SOLAR2D_PLUGIN_ENGINE" ]
++then
++	OBJROOT=obj/plugins
++	MAKE_CFLAGS=-fPIC
++	echo "\t Engine = with C/C++ plugins support"
++fi
++LIB_DIR=$OBJROOT/$CONFIG
++
++JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
++
+ CC_FLAGS=-g
+ LUA2C_CONFIGURATION="DEBUG"
+ if [ "$CONFIG" = "Release" ]
+@@ -99,35 +118,71 @@ pushd $path > /dev/null
+ 	echo " "
+ 	echo "Building Corona libraries:"
+ 
+-	echo '\t' make AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" CXXFLAGS="-s USE_SDL=2"
+-	make AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" CXXFLAGS="-s USE_SDL=2 -I\"$path/hack_includes\""
++	echo '\t' make -j$JOBS AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" OBJROOT="$OBJROOT" CFLAGS="$MAKE_CFLAGS" CXXFLAGS="-s USE_SDL=2"
++	make -j$JOBS AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" OBJROOT="$OBJROOT" CFLAGS="$MAKE_CFLAGS" CXXFLAGS="-s USE_SDL=2 -I\"$path/hack_includes\""
+ 	checkError
+ 
+ 	echo " "
+ 	echo "Copying project files:"
+-	BIN_DIR=$path/../../../bin/mac
+-	echo '\t' "$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" "$BIN_DIR"
+-	"$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" --preserve "$BIN_DIR"
+-	checkError
+-
+-	if [[ -n $(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu") ]]
++	if [ "$(uname -s)" != "Darwin" ]
+ 	then
+-		echo " "
+-		echo "Generate resource.car:"
+-		find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" | "$path"/../../../bin/mac/car -f - "$TMP_DIR/resource.car"
+-		checkError
+-		find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" -print0 | xargs -0 rm -f 
++		"${EMSDK_PYTHON:-python3}" copy_resources.py "$CONFIG" "$CORONA_PROJECT_DIR" "$TMP_DIR" obj/host/luac
+ 		checkError
+ 	else
+-		echo "Skipping .car"
++		BIN_DIR=$path/../../../bin/mac
++		echo '\t' "$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" "$BIN_DIR"
++		"$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" --preserve "$BIN_DIR"
++		checkError
++
++		if [[ -n $(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu") ]]
++		then
++			echo " "
++			echo "Generate resource.car:"
++			find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" | "$path"/../../../bin/mac/car -f - "$TMP_DIR/resource.car"
++			checkError
++			find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" -print0 | xargs -0 rm -f 
++			checkError
++		else
++			echo "Skipping .car"
++		fi
+ 	fi
+ 
+ 	echo " "
+ 	echo "Building HTML:"
+-	echo '\t' emcc obj/"$CONFIG"/libratatouille.a obj/"$CONFIG"/librtt.a $CC_FLAGS obj/"$CONFIG"/libBox2D.a $CC_FLAGS obj/"$CONFIG"/liblua.a $CC_FLAGS obj/"$CONFIG"/libpng.a $CC_FLAGS obj/"$CONFIG"/libjpeg.a $CC_FLAGS obj/"$CONFIG"/libz.a $CC_FLAGS obj/"$CONFIG"/liblfs.a $CC_FLAGS obj/"$CONFIG"/liblpeg.a $CC_FLAGS obj/"$CONFIG"/libRenderer.a -s EXTRA_EXPORTED_RUNTIME_METHODS='["ccall", "cwrap"]' -O3 -s USE_SDL=2 -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=128MB --js-library ../Rtt_PlatformWebAudioPlayer.js --js-library ../Rtt_EmscriptenPlatform.js --js-library ../Rtt_EmscriptenVideo.js --preload-file "$TMP_DIR"@/ -o "$OUTPUT_HTML"
+-	emcc obj/"$CONFIG"/libratatouille.a obj/"$CONFIG"/librtt.a $CC_FLAGS obj/"$CONFIG"/libBox2D.a $CC_FLAGS obj/"$CONFIG"/liblua.a $CC_FLAGS obj/"$CONFIG"/libpng.a $CC_FLAGS obj/"$CONFIG"/libjpeg.a $CC_FLAGS obj/"$CONFIG"/libz.a $CC_FLAGS obj/"$CONFIG"/liblfs.a $CC_FLAGS obj/"$CONFIG"/liblpeg.a $CC_FLAGS obj/"$CONFIG"/libRenderer.a -s EXTRA_EXPORTED_RUNTIME_METHODS='["ccall", "cwrap"]' -O3 -s USE_SDL=2 -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=128MB --js-library ../Rtt_PlatformWebAudioPlayer.js --js-library ../Rtt_EmscriptenPlatform.js --js-library ../Rtt_EmscriptenVideo.js -lidbfs.js --preload-file "$TMP_DIR"@/ -o "$OUTPUT_HTML"
++	LINK_FLAGS=(
++		"$LIB_DIR"/libratatouille.a "$LIB_DIR"/librtt.a "$LIB_DIR"/libBox2D.a "$LIB_DIR"/liblua.a "$LIB_DIR"/libpng.a
++		"$LIB_DIR"/libjpeg.a "$LIB_DIR"/libz.a "$LIB_DIR"/liblfs.a "$LIB_DIR"/liblpeg.a "$LIB_DIR"/libRenderer.a
++		$CC_FLAGS
++		-s "EXTRA_EXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
++		-O3
++		-s USE_SDL=2
++		-s ALLOW_MEMORY_GROWTH=1
++		-s INITIAL_MEMORY=128MB
++		--js-library ../Rtt_PlatformWebAudioPlayer.js
++		--js-library ../Rtt_EmscriptenPlatform.js
++		--js-library ../Rtt_EmscriptenVideo.js
++		--js-library ../Rtt_EmscriptenCPluginLoader.js
++		-lidbfs.js
++		--preload-file "$TMP_DIR"@/
++	)
++	if [ -n "$SOLAR2D_PLUGIN_ENGINE" ]
++	then
++		"${EMSDK_PYTHON:-python3}" engine_exports.py exports "$LIB_DIR" "$OBJROOT/exports.json"
++		checkError
++		# MAIN_MODULE=2: only keep what the engine uses itself and what is listed for plugins.
++		# Exception catching is only for plugins, the engine is compiled with -fno-exceptions.
++		LINK_FLAGS+=(-s MAIN_MODULE=2 -s DISABLE_EXCEPTION_CATCHING=0 -s "EXPORTED_FUNCTIONS=@$path/$OBJROOT/exports.json")
++	fi
++	echo '\t' emcc "${LINK_FLAGS[@]}" -o "$OUTPUT_HTML"
++	emcc "${LINK_FLAGS[@]}" -o "$OUTPUT_HTML"
+ 	checkError
+ 
++	if [ -n "$SOLAR2D_PLUGIN_ENGINE" ] && [ "$CONFIG" = "Release" ]
++	then
++		"${EMSDK_PYTHON:-python3}" engine_exports.py symbols "${OUTPUT_HTML%.html}.js" "${OUTPUT_HTML%.html}.wasm" ../plugin/engine-symbols.txt
++		checkError
++	fi
++
+ 
+ 	echo "SUCCESS! Run with command:"
+ 	echo '\t' emrun $OUTPUT_HTML
+@@ -139,5 +194,5 @@ pushd $path > /dev/null
+ 	# popd > /dev/null
+ 	# echo '\t' "\"$EMSCRIPTEN_ROOT/emrun\" \"$FULL_OUTPUT_PATH\""
+ 
+-popd $path > /dev/null
++popd > /dev/null
+ 
+diff --git a/platform/emscripten/gmake/build_template.sh b/platform/emscripten/gmake/build_template.sh
+index 6605b13..9da7d59 100755
+--- a/platform/emscripten/gmake/build_template.sh
++++ b/platform/emscripten/gmake/build_template.sh
+@@ -1,14 +1,16 @@
+-#!/bin/sh -e
++#!/bin/bash -e
+ 
+ path=`dirname $0`
+ 
+ CLEAN=true
++PLUGINS=true
+ config=Release
+ 
+ while test $# != 0
+ do
+     case "$1" in
+     -nc) CLEAN=false ;;
++    -np) PLUGINS=false ;;	# skip the engine for apps with C/C++ plugins
+ 	-d) config=Debug
+     esac
+     shift
+@@ -16,6 +18,7 @@ done
+ 
+ if [ "$CLEAN" = true ] ; then
+     make clean config=$config
++    make clean config=$config OBJROOT=obj/plugins
+ fi
+ 
+ rm -rf "$path/webtemplate_build"
+@@ -29,6 +32,11 @@ touch  "$path/assetsFolder/CORONA_FOLDER_PLACEHOLDER/zzz"
+ 
+ "$path"/build_app.sh "$path/assetsFolder" "$path/webtemplate_build/coronaHtml5App.html" $config
+ 
++# webPackageApp.lua takes this engine instead if there are C/C++ plugins in the app
++if [ "$PLUGINS" = true ] ; then
++    SOLAR2D_PLUGIN_ENGINE=1 "$path"/build_app.sh "$path/assetsFolder" "$path/webtemplate_build/html-plugins/coronaHtml5App.html" $config
++fi
++
+ rm -rf "$path/assetsFolder"
+ 
+ 
+@@ -39,6 +47,7 @@ rm coronaHtml5App.html
+ mkdir html
+ mv coronaHtml5App.* html/
+ rm html/coronaHtml5App.data
++rm -f html-plugins/coronaHtml5App.html html-plugins/coronaHtml5App.data
+ cp ../template.webapp/emscripten.html html/index.html
+ cp ../template.webapp/emscripten-debug.html html/index-debug.html
+ cp ../template.webapp/emscripten-nosplash.html html/index-nosplash.html
+diff --git a/platform/emscripten/gmake/copy_resources.py b/platform/emscripten/gmake/copy_resources.py
+new file mode 100755
+index 0000000..e4d46a6
+--- /dev/null
++++ b/platform/emscripten/gmake/copy_resources.py
+@@ -0,0 +1,66 @@
++#!/usr/bin/env python3
++"""Prepares files of a Corona project for build_app.sh. Replaces bin/mac/CopyResources.sh and bin/mac/car outside of macOS.
++
++    copy_resources.py CONFIG PROJECT_DIR OUTPUT_DIR LUAC
++"""
++
++import os
++import shutil
++import struct
++import subprocess
++import sys
++
++
++def u32(value):
++    return struct.pack('<I', value)
++
++
++def padded(data, size=None):
++    size = len(data) if size is None else size
++    return data.ljust((size + 3) & ~3, b'\0')
++
++
++def write_car(path, entries):
++    """The format is described in librtt/Rtt_Archive.cpp"""
++    contents_size = 4 + sum(12 + len(padded(name, len(name) + 1)) for name, _ in entries)
++    offset = 4 + 8 + contents_size
++    contents, body = u32(len(entries)), b''
++    for name, data in entries:
++        contents += u32(1) + u32(offset + len(body)) + u32(len(name)) + padded(name, len(name) + 1)
++        data_padded = padded(data)
++        body += u32(2) + u32(4 + len(data_padded)) + u32(len(data)) + data_padded
++    with open(path, 'wb') as f:
++        f.write(b'rac\x01' + u32(1) + u32(contents_size) + contents + body + u32(0xFFFFFFFF) + u32(0))
++
++
++def main(config, project, output, luac):
++    entries = []
++    for folder, folders, files in os.walk(project):
++        folders[:] = sorted(name for name in folders if not name.startswith('.'))
++        relative = os.path.relpath(folder, project)
++        relative = '' if relative == '.' else relative
++        os.makedirs(os.path.join(output, relative), exist_ok=True)
++        for name in sorted(files):
++            source = os.path.join(folder, name)
++            if name.startswith('.') or name == 'build.settings':
++                continue
++            if not name.endswith('.lua'):
++                shutil.copyfile(source, os.path.join(output, relative, name))
++                continue
++            # scripts/menu.lua becomes scripts.menu.lu
++            module = os.path.join(relative, name)[:-4].replace(os.sep, '.') + '.lu'
++            compiled = os.path.join(output, module)
++            strip = ['-s'] if config.lower() != 'debug' else []
++            if subprocess.call([luac] + strip + ['-o', compiled, source]) != 0:
++                sys.exit(1)
++            with open(compiled, 'rb') as f:
++                entries.append((module.encode('utf-8'), f.read()))
++            os.remove(compiled)
++    if entries:
++        write_car(os.path.join(output, 'resource.car'), entries)
++
++
++if __name__ == '__main__':
++    if len(sys.argv) != 5:
++        sys.exit(__doc__)
++    main(*sys.argv[1:])
+diff --git a/platform/emscripten/gmake/corona.make b/platform/emscripten/gmake/corona.make
+index 359a2a3..ee39366 100644
+--- a/platform/emscripten/gmake/corona.make
++++ b/platform/emscripten/gmake/corona.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/corona
++  OBJDIR     = $(OBJROOT)/Debug/corona
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libcorona.a
+   TARGET_JS  = $(TARGETDIR)/libcorona.js
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
+@@ -32,9 +36,9 @@ ifeq ($(config),Debug)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -L../../../Build/gmake/bin/Debug
+-#  LDDEPS    += obj/Debug/libBox2D.a obj/Debug/libRenderer.a obj/Debug/liblfs.a obj/Debug/liblpeg.a obj/Debug/liblua.a obj/Debug/libratatouille.a obj/Debug/librtt.a obj/Debug/libz.a obj/Debug/libjpeg.a obj/Debug/libpng.a
++#  LDDEPS    += $(OBJROOT)/Debug/libBox2D.a $(OBJROOT)/Debug/libRenderer.a $(OBJROOT)/Debug/liblfs.a $(OBJROOT)/Debug/liblpeg.a $(OBJROOT)/Debug/liblua.a $(OBJROOT)/Debug/libratatouille.a $(OBJROOT)/Debug/librtt.a $(OBJROOT)/Debug/libz.a $(OBJROOT)/Debug/libjpeg.a $(OBJROOT)/Debug/libpng.a
+ #  LIBS      += $(LDDEPS)
+-  LINKCMD    = $(AR) -rcs $(TARGET) obj/Debug/libBox2D.a obj/Debug/libRenderer.a obj/Debug/liblfs.a obj/Debug/liblpeg.a obj/Debug/liblua.a obj/Debug/libratatouille.a obj/Debug/librtt.a obj/Debug/libz.a obj/Debug/libjpeg.a obj/Debug/libpng.a
++  LINKCMD    = $(AR) -rcs $(TARGET) $(OBJROOT)/Debug/libBox2D.a $(OBJROOT)/Debug/libRenderer.a $(OBJROOT)/Debug/liblfs.a $(OBJROOT)/Debug/liblpeg.a $(OBJROOT)/Debug/liblua.a $(OBJROOT)/Debug/libratatouille.a $(OBJROOT)/Debug/librtt.a $(OBJROOT)/Debug/libz.a $(OBJROOT)/Debug/libjpeg.a $(OBJROOT)/Debug/libpng.a
+   #LINKCMD    = $(CXX) -g -o $(TARGET) $(RESOURCES) $(ARCH) $(ALL_LDFLAGS) $(LIBS)
+   define PREBUILDCMDS
+   endef
+@@ -46,9 +50,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/corona
++  OBJDIR     = $(OBJROOT)/Release/corona
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libcorona.a
+   TARGET_JS  = $(TARGETDIR)/libcorona.js
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+@@ -58,9 +62,9 @@ ifeq ($(config),Release)
+   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
+   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
+   ALL_LDFLAGS   += $(LDFLAGS) -L../../../Build/gmake/bin/Release -Wl,-x
+-#  LDDEPS    += obj/Debug/libBox2D.a obj/Debug/libRenderer.a obj/Debug/liblfs.a obj/Debug/liblpeg.a obj/Debug/liblua.a obj/Debug/libratatouille.a obj/Debug/librtt.a obj/Debug/libz.a obj/Debug/libjpeg.a obj/Debug/libpng.a
++#  LDDEPS    += $(OBJROOT)/Debug/libBox2D.a $(OBJROOT)/Debug/libRenderer.a $(OBJROOT)/Debug/liblfs.a $(OBJROOT)/Debug/liblpeg.a $(OBJROOT)/Debug/liblua.a $(OBJROOT)/Debug/libratatouille.a $(OBJROOT)/Debug/librtt.a $(OBJROOT)/Debug/libz.a $(OBJROOT)/Debug/libjpeg.a $(OBJROOT)/Debug/libpng.a
+ #  LIBS      += $(LDDEPS)
+-  LINKCMD    = $(AR) -rcs $(TARGET) obj/Release/libBox2D.a obj/Release/libRenderer.a obj/Release/liblfs.a obj/Release/liblpeg.a obj/Release/liblua.a obj/Release/libratatouille.a obj/Release/librtt.a obj/Release/libz.a obj/Release/libjpeg.a obj/Release/libpng.a
++  LINKCMD    = $(AR) -rcs $(TARGET) $(OBJROOT)/Release/libBox2D.a $(OBJROOT)/Release/libRenderer.a $(OBJROOT)/Release/liblfs.a $(OBJROOT)/Release/liblpeg.a $(OBJROOT)/Release/liblua.a $(OBJROOT)/Release/libratatouille.a $(OBJROOT)/Release/librtt.a $(OBJROOT)/Release/libz.a $(OBJROOT)/Release/libjpeg.a $(OBJROOT)/Release/libpng.a
+   #LINKCMD    = $(CXX) -O2 -o $(TARGET) $(RESOURCES) $(ARCH) $(ALL_LDFLAGS) $(LIBS)
+   define PREBUILDCMDS
+   endef
+diff --git a/platform/emscripten/gmake/engine_exports.py b/platform/emscripten/gmake/engine_exports.py
+new file mode 100755
+index 0000000..40efffb
+--- /dev/null
++++ b/platform/emscripten/gmake/engine_exports.py
+@@ -0,0 +1,68 @@
++#!/usr/bin/env python3
++"""Lists what the plugin-capable engine offers to C/C++ plugins. Used by build_app.sh.
++
++    engine_exports.py exports LIBS_DIR OUTPUT.json          before linking: value for -s EXPORTED_FUNCTIONS=@OUTPUT.json
++    engine_exports.py symbols ENGINE.js ENGINE.wasm OUTPUT  after linking: symbol names for plugin/build_plugin.py
++"""
++
++import json
++import os
++import re
++import shutil
++import subprocess
++import sys
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++PLUGIN_DIR = os.path.join(HERE, '..', 'plugin')
++
++# Used by the code Emscripten generates for setjmp/longjmp and C++ exceptions, and by its JavaScript library
++# A plugin must not have own copies of these: JavaScript code only sets the ones of the engine
++RUNTIME = ['malloc', 'free', 'saveSetjmp', 'testSetjmp', 'setThrew', '__THREW__', '__threwValue', 'emscripten_longjmp',
++           'emscripten_builtin_malloc', 'emscripten_builtin_free']
++
++
++def write_exports(libs_dir, output):
++    names = set(RUNTIME)
++
++    with open(os.path.join(PLUGIN_DIR, 'libc-exports.txt')) as f:
++        for line in f:
++            names.update(line.split('#')[0].split())
++
++    # Everything public in Lua and Corona C API
++    libs = [os.path.join(libs_dir, name) for name in ('liblua.a', 'librtt.a')]
++    text = subprocess.check_output([shutil.which('emnm'), '--defined-only'] + libs, stderr=subprocess.DEVNULL).decode()
++    api = set(re.findall(r'^[0-9a-f]+ T ((?:lua_|luaL_|Corona)\w+)$', text, re.MULTILINE))
++    if 'lua_pushstring' not in api or 'CoronaLuaNewRef' not in api:
++        sys.exit('ERROR: failed to read Lua and Corona API from ' + libs_dir)
++    names.update(api)
++
++    with open(output, 'w') as f:
++        json.dump(['_main'] + sorted('_' + name for name in names), f)
++
++
++def write_symbols(js, wasm, output):
++    sys.path.insert(0, PLUGIN_DIR)
++    from build_plugin import Wasm
++
++    names = set(name for name in Wasm(wasm).exports if '$' not in name)
++    with open(js, encoding='utf-8') as f:
++        text = f.read()
++    # What JavaScript gives to WebAssembly...
++    table = re.search(r'\basmLibraryArg\s*=\s*{(.*?)}', text, re.DOTALL).group(1)
++    names.update(re.findall(r'["\']?([\w$]+)["\']?\s*:', table))
++    # ...and what CoronaCPluginJSFunctions() publishes for plugins
++    table = re.search(r'\bCoronaCPluginJSFunctions\s*=\s*function\s*\(\)\s*{(.*?)}', text, re.DOTALL).group(1)
++    names.update(re.findall(r'=\s*_(\w+)', table))
++    # internal C++ functions, different in every build
++    names = set(name for name in names if not name.startswith('_Z'))
++    with open(output, 'w', newline='\n') as f:
++        f.write('\n'.join(sorted(names)) + '\n')
++
++
++if __name__ == '__main__':
++    if len(sys.argv) == 4 and sys.argv[1] == 'exports':
++        write_exports(*sys.argv[2:])
++    elif len(sys.argv) == 5 and sys.argv[1] == 'symbols':
++        write_symbols(*sys.argv[2:])
++    else:
++        sys.exit(__doc__)
+diff --git a/platform/emscripten/gmake/jpeg.make b/platform/emscripten/gmake/jpeg.make
+index 1abb8e7..dc226f5 100644
+--- a/platform/emscripten/gmake/jpeg.make
++++ b/platform/emscripten/gmake/jpeg.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/jpeg
++  OBJDIR     = $(OBJROOT)/Debug/jpeg
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libjpeg.a
+   DEFINES   += -DRtt_DEBUG -Djpeg_USE_APICHECK
+   INCLUDES  += -I../../../external/jpeg-5.1.3/src
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/jpeg
++  OBJDIR     = $(OBJROOT)/Release/jpeg
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libjpeg.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/jpeg-5.1.3/src
+diff --git a/platform/emscripten/gmake/lfs.make b/platform/emscripten/gmake/lfs.make
+index f7d39f6..e9a7768 100644
+--- a/platform/emscripten/gmake/lfs.make
++++ b/platform/emscripten/gmake/lfs.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/lfs
++  OBJDIR     = $(OBJROOT)/Debug/lfs
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/liblfs.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
+   INCLUDES  += -I../../../external/luafilesystem/src -I../../../external/lua-5.1.3/src
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/lfs
++  OBJDIR     = $(OBJROOT)/Release/lfs
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/liblfs.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/luafilesystem/src -I../../../external/lua-5.1.3/src
+diff --git a/platform/emscripten/gmake/lpeg.make b/platform/emscripten/gmake/lpeg.make
+index a5242fc..6c555a0 100644
+--- a/platform/emscripten/gmake/lpeg.make
++++ b/platform/emscripten/gmake/lpeg.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/lpeg
++  OBJDIR     = $(OBJROOT)/Debug/lpeg
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/liblpeg.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
+   INCLUDES  += -I../../../external/lpeg -I../../../external/lua-5.1.3/src
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/lpeg
++  OBJDIR     = $(OBJROOT)/Release/lpeg
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/liblpeg.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/lpeg -I../../../external/lua-5.1.3/src
+diff --git a/platform/emscripten/gmake/lua.make b/platform/emscripten/gmake/lua.make
+index fd3e4b5..e9dd9f7 100644
+--- a/platform/emscripten/gmake/lua.make
++++ b/platform/emscripten/gmake/lua.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/lua
++  OBJDIR     = $(OBJROOT)/Debug/lua
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/liblua.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
+   INCLUDES  += -I../../../external/lua-5.1.3/src
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/lua
++  OBJDIR     = $(OBJROOT)/Release/lua
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/liblua.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/lua-5.1.3/src
+diff --git a/platform/emscripten/gmake/lua2cpp.make b/platform/emscripten/gmake/lua2cpp.make
+index abb4bc4..e857ada 100644
+--- a/platform/emscripten/gmake/lua2cpp.make
++++ b/platform/emscripten/gmake/lua2cpp.make
+@@ -3,6 +3,21 @@ UPPER_CONFIG = $(shell echo $(config) | tr '[:lower:]' '[:upper:]')
+ 
+ ROOT = ../..
+ 
++# lua/luac used while building must run on this machine. macOS uses the binaries in the repository,
++# every other OS builds its own copy with the native C compiler (set HOSTCC to change it).
++HOSTCC ?= cc
++ifeq ($(shell uname -s),Darwin)
++  HOST_LUA_DIR = ../../../bin/mac
++  HOST_LUA =
++  LUA_TO_NATIVE = ../../android/ndk/lua_to_native.sh
++else
++  HOST_LUA_DIR = obj/host
++  HOST_LUA = $(HOST_LUA_DIR)/lua $(HOST_LUA_DIR)/luac
++  LUA_TO_NATIVE = SOLAR2D_HOST_LUA_DIR="$(CURDIR)/$(HOST_LUA_DIR)" ../../android/ndk/lua_to_native.sh
++endif
++HOST_LUA_SRC = $(ROOT)/../external/lua-5.1.3/src
++HOST_LUA_LIB = $(filter-out %/lua.c %/luac.c %/print.c %/noparser.c %/luaconf.c, $(wildcard $(HOST_LUA_SRC)/*.c))
++
+ SRCS =	../shell.lua \
+ 		$(ROOT)/resources/init.lua \
+ 		$(ROOT)/../external/lpeg/re.lua \
+@@ -145,9 +160,9 @@ SRCS =	../shell.lua \
+ CPPS = $(patsubst %.lua, ../lua/%.cpp, $(notdir $(SRCS)))
+ 
+ define ruletemp
+-$(patsubst %.lua, ../lua/%.cpp, $(notdir $(1))): $(1)
++$(patsubst %.lua, ../lua/%.cpp, $(notdir $(1))): $(1) | $(HOST_LUA)
+ 	@mkdir -p ../lua
+-	@BUILD_CONFIG=$(UPPER_CONFIG) ../../android/ndk/lua_to_native.sh $$< ../lua/ # $$@
++	@BUILD_CONFIG=$(UPPER_CONFIG) $(LUA_TO_NATIVE) $$< ../lua/ # $$@
+ endef
+ 
+ $(foreach src, $(SRCS), $(eval $(call ruletemp, $(src))) )
+@@ -155,6 +170,14 @@ $(foreach src, $(SRCS), $(eval $(call ruletemp, $(src))) )
+ 
+ .PHONY: all
+ 
++obj/host/lua: $(HOST_LUA_LIB) $(HOST_LUA_SRC)/lua.c
++	@mkdir -p obj/host
++	@$(HOSTCC) -O2 -DLUA_USE_POSIX -I$(HOST_LUA_SRC) -o $@ $^ -lm
++
++obj/host/luac: $(HOST_LUA_LIB) $(HOST_LUA_SRC)/luac.c $(HOST_LUA_SRC)/print.c
++	@mkdir -p obj/host
++	@$(HOSTCC) -O2 -DLUA_USE_POSIX -I$(HOST_LUA_SRC) -o $@ $^ -lm
++
+ ../lua/CoronaLibrary-lua.cpp: ../lua/CoronaLibrary.cpp
+ 	cp $< $@
+ 
+@@ -164,9 +187,9 @@ $(foreach src, $(SRCS), $(eval $(call ruletemp, $(src))) )
+ SOCKET_FILES = ftp headers http ltn12 mbox mime smtp socket ssl tp url
+ SOCKET_DST = $(patsubst %, ../lua/socket/%.c, $(SOCKET_FILES))
+ 
+-../lua/socket/%.c : ../../../external/luasocket/src/%.lua
++../lua/socket/%.c : ../../../external/luasocket/src/%.lua | $(HOST_LUA)
+ 	@mkdir -p ../lua/socket/
+-	@../../../bin/mac/lua2c.sh $< ../lua/socket/. $(UPPER_CONFIG) ../../../bin/mac
++	@../../../bin/mac/lua2c.sh $< ../lua/socket/. $(UPPER_CONFIG) $(HOST_LUA_DIR)
+ 
+ # aggregate target
+ 
+diff --git a/platform/emscripten/gmake/png.make b/platform/emscripten/gmake/png.make
+index 703fbe7..22dea38 100644
+--- a/platform/emscripten/gmake/png.make
++++ b/platform/emscripten/gmake/png.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/png
++  OBJDIR     = $(OBJROOT)/Debug/png
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libpng.a
+   DEFINES   += -DRtt_DEBUG -Dpng_USE_APICHECK
+   INCLUDES  += -I../../../external/libpng1243b01 -I../../../external/zlib123
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/png
++  OBJDIR     = $(OBJROOT)/Release/png
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libpng.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/libpng1243b01 -I../../../external/zlib123
+diff --git a/platform/emscripten/gmake/ratatouille.make b/platform/emscripten/gmake/ratatouille.make
+index 8ac488c..4e526f3 100644
+--- a/platform/emscripten/gmake/ratatouille.make
++++ b/platform/emscripten/gmake/ratatouille.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/ratatouille
++  OBJDIR     = $(OBJROOT)/Debug/ratatouille
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libratatouille.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../../../librtt/Core -I../../../external/lua-5.1.3/src -I.. -I../../../external/libpng1243b01 -I../../../external/zlib123 -I../../../external/libjpeg -I../../shared
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/ratatouille
++  OBJDIR     = $(OBJROOT)/Release/ratatouille
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libratatouille.a
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../../../librtt -I../../../librtt/Core -I../../../external/lua-5.1.3/src -I.. -I../../../external/libpng1243b01 -I../../../external/zlib123 -I../../../external/libjpeg -I../../shared
+diff --git a/platform/emscripten/gmake/rtt.make b/platform/emscripten/gmake/rtt.make
+index b8dad68..82d24aa 100644
+--- a/platform/emscripten/gmake/rtt.make
++++ b/platform/emscripten/gmake/rtt.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/rtt
++  OBJDIR     = $(OBJROOT)/Debug/rtt
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/librtt.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../ -I../../../librtt -I../../../librtt/Corona -I../../../external/b2Separator-cpp -I../../../external/Box2D -I../../../external/fft -I../../../external/lua-5.1.3/src -I../../../external/luasocket/src -I../../../external/smoothpolygon -I../system/include
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/rtt
++  OBJDIR     = $(OBJROOT)/Release/rtt
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/librtt.a
+   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
+   INCLUDES  += -I../ -I../../../librtt -I../../../librtt/Corona -I../../../external/b2Separator-cpp -I../../../external/Box2D -I../../../external/fft -I../../../external/lua-5.1.3/src -I../../../external/luasocket/src -I../../../external/smoothpolygon -I../system/include
+diff --git a/platform/emscripten/gmake/socket.make b/platform/emscripten/gmake/socket.make
+index 1be2979..9991a29 100644
+--- a/platform/emscripten/gmake/socket.make
++++ b/platform/emscripten/gmake/socket.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/socket
++  OBJDIR     = $(OBJROOT)/Debug/socket
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libsocket.a
+   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
+   INCLUDES  += -I../../../external/luasocket/src -I../../../external/lua-5.1.3/src -I../../../librtt/Corona
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/socket
++  OBJDIR     = $(OBJROOT)/Release/socket
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libsocket.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/luasocket/src -I../../../external/lua-5.1.3/src -I../../../librtt/Corona
+diff --git a/platform/emscripten/gmake/z.make b/platform/emscripten/gmake/z.make
+index f30509a..18b61e0 100644
+--- a/platform/emscripten/gmake/z.make
++++ b/platform/emscripten/gmake/z.make
+@@ -3,6 +3,10 @@ ifndef config
+   config=Debug
+ endif
+ 
++ifndef OBJROOT
++  OBJROOT=obj
++endif
++
+ ifndef verbose
+   SILENT = @
+ endif
+@@ -20,9 +24,9 @@ ifndef RESCOMP
+ endif
+ 
+ ifeq ($(config),Debug)
+-  OBJDIR     = obj/Debug/z
++  OBJDIR     = $(OBJROOT)/Debug/z
+   # TARGETDIR  = ../../../Build/gmake/bin/Debug
+-  TARGETDIR  = obj/Debug
++  TARGETDIR  = $(OBJROOT)/Debug
+   TARGET     = $(TARGETDIR)/libz.a
+ #  DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
+   INCLUDES  += -I../../../external/zlib123
+@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
+ endif
+ 
+ ifeq ($(config),Release)
+-  OBJDIR     = obj/Release/z
++  OBJDIR     = $(OBJROOT)/Release/z
+   # TARGETDIR  = ../../../Build/gmake/bin/Release
+-  TARGETDIR  = obj/Release
++  TARGETDIR  = $(OBJROOT)/Release
+   TARGET     = $(TARGETDIR)/libz.a
+   DEFINES   += -DNDEBUG
+   INCLUDES  += -I../../../external/zlib123
+diff --git a/platform/emscripten/main.cpp b/platform/emscripten/main.cpp
+index 2d31c68..400495f 100644
+--- a/platform/emscripten/main.cpp
++++ b/platform/emscripten/main.cpp
+@@ -15,12 +15,26 @@
+ #include <assert.h>
+ #include "Rtt_EmscriptenContext.h"
+ 
++#ifdef EMSCRIPTEN
++#include "Rtt_EmscriptenCPluginLoader.h"
++
++static void StartApp()
++{
++	// Lives as long as the page does: Start() leaves the function by throwing to the browser's event loop
++	Rtt::CoronaAppContext *context = new Rtt::CoronaAppContext("");
++	context->Start();
++}
++#endif
++
+ int main(int argc, char *argv[])
+ {
+ 	using namespace Rtt;
+ 
+ 	#ifdef EMSCRIPTEN
+-		CoronaAppContext context("");
++		if (EmscriptenCPluginLoader::Preload(&StartApp) == false)
++		{
++			StartApp();
++		}
+ 	#else
+ 		// for debugging
+ 
+@@ -30,11 +44,8 @@ int main(int argc, char *argv[])
+ //	  char* workdir = _getcwd( NULL, 0 );
+ 		_chdir(app);  
+ 		CoronaAppContext context(app);
++		context.Start();
+ 	#endif
+ 
+-	context.Start();
+-
+-
+-
+ 	return 0;
+ }
+diff --git a/platform/emscripten/plugin/README.md b/platform/emscripten/plugin/README.md
+new file mode 100644
+index 0000000..ab05df9
+--- /dev/null
++++ b/platform/emscripten/plugin/README.md
+@@ -0,0 +1,55 @@
++# C/C++ plugins for HTML5
++
++A plugin is compiled to a WebAssembly side module, `plugin_name.wasm`, and packaged with the app like any other file.
++The engine loads it when the app starts, and `require "plugin.name"` calls `luaopen_plugin_name()` in it.
++The same C/C++ sources work on the other platforms.
++
++## Build a plugin
++
++1. Install [Emscripten SDK](https://github.com/emscripten-core/emsdk) **2.0.34**, the version the engine is built with:
++
++   ```
++   emsdk install 2.0.34
++   emsdk activate 2.0.34
++   emsdk_env
++   ```
++
++2. Compile the sources (`build_plugin.sh` on macOS and Linux):
++
++   ```
++   build_plugin.bat plugin.samplec samples\c\plugin_samplec.c
++   ```
++
++   Useful options: `-I` and `-D`, `-o` output directory, `--exceptions` for C++ `try`/`catch`, `--debug`,
++   `--flag=-std=c++17` to pass anything else to the compiler, `--package` to create `data.tgz`.
++
++3. Put the result where the build finds it, either
++   * next to `main.lua`, as `plugin_samplec.wasm` or `plugin/samplec.wasm`, or
++   * as a regular plugin: `Solar2DPlugins/<publisherId>/plugin.samplec/web/data.tgz` with an entry in `build.settings`.
++
++`samples/app` checks both sample plugins and shows the results.
++
++## What a plugin can use
++
++* Lua and Corona C API (`lua_*`, `luaL_*`, `Corona*`)
++* C library functions listed in `libc-exports.txt`, `setjmp`/`longjmp`
++* C++ standard library, RTTI, and exceptions with `--exceptions`
++* OpenGL ES 2 functions; the engine's context is current while Lua code runs
++* `emscripten_run_script`, `emscripten_run_script_int`, `emscripten_run_script_string`, `emscripten_get_now`
++
++`build_plugin` compares the result with `engine-symbols.txt` and names everything the engine doesn't have.
++
++Not supported: `EM_ASM` and `EM_JS` (use `emscripten_run_script*`), threads, Emscripten ports, and side modules which
++depend on other side modules (link the libraries into the plugin instead).
++
++## How it works
++
++* `gmake/build_template.sh` builds two engines into `webtemplate.zip`. `html` is the regular one. `html-plugins` is linked
++  with `MAIN_MODULE=2` and is bigger. `webPackageApp.lua` takes `html-plugins` only if the app has a side module in it,
++  so apps without C/C++ plugins don't change.
++* Browsers don't let large modules compile synchronously, and `require()` is synchronous. So `main()` compiles all the
++  side modules first and starts the app when they are ready. See `Rtt_EmscriptenCPluginLoader.js`.
++* A plugin that fails to load doesn't stop the app. The reason is in the console and in the error of `require()`.
++* `gmake/engine_exports.py` tells the linker what to keep for plugins: Lua and Corona API are read from the libraries,
++  C functions from `libc-exports.txt`. After changing them, rebuild the template and all the engines in use.
++* Functions linked into the engine as `luaopen_*` are still found first, as before.
+diff --git a/platform/emscripten/plugin/build_plugin.bat b/platform/emscripten/plugin/build_plugin.bat
+new file mode 100644
+index 0000000..f54ef7d
+--- /dev/null
++++ b/platform/emscripten/plugin/build_plugin.bat
+@@ -0,0 +1,8 @@
++@echo off
++rem Builds a Solar2D C/C++ plugin for HTML5. Run without arguments to see the options.
++rem Run emsdk_env.bat of Emscripten SDK 2.0.34 in the same console first.
++setlocal
++set "PYTHON_EXE=%EMSDK_PYTHON%"
++if not defined PYTHON_EXE set "PYTHON_EXE=python"
++"%PYTHON_EXE%" "%~dp0build_plugin.py" %*
++exit /b %ERRORLEVEL%
+diff --git a/platform/emscripten/plugin/build_plugin.py b/platform/emscripten/plugin/build_plugin.py
+new file mode 100755
+index 0000000..207aec3
+--- /dev/null
++++ b/platform/emscripten/plugin/build_plugin.py
+@@ -0,0 +1,287 @@
++#!/usr/bin/env python3
++"""Builds a Solar2D C/C++ plugin for HTML5: compiles the sources into <plugin_name>.wasm.
++
++    build_plugin plugin.name source.c [source.cpp ...] [options]
++
++Needs an activated Emscripten SDK of the same version the web template was built with.
++"""
++
++import argparse
++import os
++import re
++import shutil
++import subprocess
++import sys
++import tarfile
++import tempfile
++
++HERE = os.path.dirname(os.path.abspath(__file__))
++ROOT = os.path.normpath(os.path.join(HERE, '..', '..', '..'))
++EMSCRIPTEN_VERSION = '2.0.34'
++# Provided by the loader for every plugin
++LOADER_SYMBOLS = {'memory', '__indirect_function_table', '__memory_base', '__table_base', '__stack_pointer'}
++
++
++def fail(message):
++    print('ERROR: ' + message, file=sys.stderr)
++    sys.exit(1)
++
++
++def tool(name):
++    path = shutil.which(name)
++    if not path:
++        fail("'%s' is not found. Install Emscripten SDK %s and run emsdk_env first." % (name, EMSCRIPTEN_VERSION))
++    return path
++
++
++def run(command, verbose):
++    if verbose:
++        print(' '.join(command))
++    if subprocess.call(command) != 0:
++        fail('command failed: ' + ' '.join(command))
++
++
++class Wasm:
++    """Reads names of imports and exports of a WebAssembly module"""
++
++    def __init__(self, path):
++        with open(path, 'rb') as f:
++            self.data = f.read()
++        self.pos = 8
++        self.imports = []
++        self.exports = []
++        while self.pos < len(self.data):
++            section = self.data[self.pos]
++            self.pos += 1
++            size = self.leb()
++            end = self.pos + size
++            if section == 2:
++                self.read_imports()
++            elif section == 7:
++                self.exports = [self.read_export() for _ in range(self.leb())]
++            self.pos = end
++
++    def leb(self):
++        result = shift = 0
++        while True:
++            byte = self.data[self.pos]
++            self.pos += 1
++            result |= (byte & 0x7f) << shift
++            shift += 7
++            if not byte & 0x80:
++                return result
++
++    def string(self):
++        size = self.leb()
++        self.pos += size
++        return self.data[self.pos - size:self.pos].decode('utf-8')
++
++    def limits(self):
++        if self.leb() & 1:
++            self.leb()
++        self.leb()
++
++    def read_imports(self):
++        for _ in range(self.leb()):
++            module, name, kind = self.string(), self.string(), self.leb()
++            if kind == 0:       # function
++                self.leb()
++            elif kind == 1:     # table
++                self.leb()
++                self.limits()
++            elif kind == 2:     # memory
++                self.limits()
++            elif kind == 3:     # global
++                self.pos += 2
++            elif kind == 4:     # tag
++                self.leb()
++                self.leb()
++            self.imports.append((module, name))
++
++    def read_export(self):
++        name = self.string()
++        self.leb()
++        self.leb()
++        return name
++
++
++class ObjectFile:
++    """Makes symbols of an object file private: everything what is defined there, except one function.
++
++    The linker lets other modules replace inline and template functions of a side module (they are "weak"), so calls
++    of them go through JavaScript, or worse, end up in the engine or in another plugin. C++ standard library is full
++    of such functions. There is no linker flag against it, but it is just a few bits in the symbol table.
++    """
++
++    WEAK, LOCAL, HIDDEN, UNDEFINED, EXPORTED, EXPLICIT_NAME = 0x01, 0x02, 0x04, 0x10, 0x20, 0x40
++
++    def __init__(self, path):
++        self.path = path
++        with open(path, 'rb') as f:
++            self.data = bytearray(f.read())
++        self.pos = 0
++
++    def leb(self):
++        result = shift = 0
++        while True:
++            byte = self.data[self.pos]
++            self.pos += 1
++            result |= (byte & 0x7f) << shift
++            shift += 7
++            if not byte & 0x80:
++                return result
++
++    def string(self):
++        size = self.leb()
++        self.pos += size
++        return bytes(self.data[self.pos - size:self.pos])
++
++    def make_private(self, keep):
++        self.pos = 8
++        while self.pos < len(self.data):
++            section = self.leb()
++            end = self.leb()
++            end += self.pos
++            if section == 0 and self.string() == b'linking':
++                self.leb()      # version
++                while self.pos < end:
++                    kind = self.leb()
++                    next_pos = self.leb()
++                    next_pos += self.pos
++                    if kind == 8:
++                        self.symbol_table(keep.encode())
++                    self.pos = next_pos
++            self.pos = end
++        with open(self.path, 'wb') as f:
++            f.write(self.data)
++
++    def symbol_table(self, keep):
++        for _ in range(self.leb()):
++            kind = self.leb()
++            flags_pos = self.pos
++            flags = self.leb()
++            undefined = flags & self.UNDEFINED
++            name = b''
++            if kind == 1:       # data: name, then segment, offset and size
++                name = self.string()
++                for _ in range(0 if undefined else 3):
++                    self.leb()
++            else:
++                self.leb()
++                if kind != 3 and (not undefined or flags & self.EXPLICIT_NAME):
++                    name = self.string()
++            if kind != 3 and not undefined and not flags & self.LOCAL and name != keep:
++                self.data[flags_pos] = self.data[flags_pos] & ~(self.WEAK | self.EXPORTED) | self.HIDDEN
++
++
++def check_version(emcc):
++    text = subprocess.run([emcc, '--version'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout.decode('utf-8', 'replace')
++    match = re.search(r'\b(\d+\.\d+\.\d+)\b', text)
++    version = match.group(1) if match else 'unknown'
++    if version != EMSCRIPTEN_VERSION:
++        print('WARNING: the engine is built with Emscripten %s, this is %s. The plugin may fail to load.' % (EMSCRIPTEN_VERSION, version))
++
++
++def check_symbols(path, symbols_path, open_function):
++    wasm = Wasm(path)
++    if open_function not in wasm.exports:
++        fail("%s() is not found. The sources have to define it as 'CORONA_EXPORT int %s( lua_State *L )'." % (open_function, open_function))
++    if not os.path.isfile(symbols_path):
++        print("WARNING: %s is not found, can't check that the engine has everything the plugin needs" % symbols_path)
++        return
++    with open(symbols_path) as f:
++        known = set(f.read().split()) | LOADER_SYMBOLS | set(wasm.exports)
++    generated = re.compile(r'^(invoke_|__cxa_find_matching_catch_)')
++    missing = sorted({name for _, name in wasm.imports if name not in known and not generated.match(name)})
++    if missing:
++        os.remove(path)
++        fail('the engine does not provide:\n    ' + '\n    '.join(missing) +
++             "\nAdd the missing library to the sources. If it is a C library function, it can be added to libc-exports.txt,"
++             "\nbut then the plugin only works with a web template that is rebuilt after that.")
++
++
++def main():
++    parser = argparse.ArgumentParser(prog='build_plugin', description='Builds a Solar2D C/C++ plugin for HTML5.')
++    parser.add_argument('name', help='what is passed to require(), for example plugin.name')
++    parser.add_argument('sources', nargs='+', help='.c, .cc, .cpp, .cxx, .o and .a files')
++    parser.add_argument('-o', '--output', default='.', help='output directory (default: current directory)')
++    parser.add_argument('-I', dest='includes', action='append', default=[], metavar='DIR', help='add include directory')
++    parser.add_argument('-D', dest='defines', action='append', default=[], metavar='NAME[=VALUE]', help='add macro definition')
++    parser.add_argument('--flag', action='append', default=[], metavar='FLAG', help='pass a flag to the compiler, for example --flag=-std=c++17')
++    parser.add_argument('--exceptions', action='store_true', help='support C++ try/catch (makes the plugin bigger and slower)')
++    parser.add_argument('--debug', action='store_true', help='keep function names and do not optimize')
++    parser.add_argument('--package', action='store_true', help='also create data.tgz to put into Solar2DPlugins/<publisher>/<plugin>/web')
++    parser.add_argument('--symbols', default=os.path.join(HERE, 'engine-symbols.txt'), help='list of what the engine provides')
++    parser.add_argument('-v', '--verbose', action='store_true', help='print commands')
++    args = parser.parse_args()
++
++    emcc, empp = tool('emcc'), tool('em++')
++    check_version(emcc)
++
++    module = args.name.replace('.', '_')
++    open_function = 'luaopen_' + module
++    optimize = ['-O0', '-g2'] if args.debug else ['-O2']
++    exceptions = ['-fexceptions'] if args.exceptions else []
++
++    flags = ['-fPIC', '-fvisibility=hidden', '-DRtt_EMSCRIPTEN_ENV'] + optimize + exceptions
++    if not args.debug:
++        flags.append('-DNDEBUG')
++    flags += ['-I' + d for d in args.includes]
++    flags += ['-I' + os.path.join(ROOT, *d) for d in (('librtt', 'Corona'), ('librtt',), ('external', 'lua-5.1.3', 'src'))]
++    flags += ['-D' + d for d in args.defines] + args.flag
++
++    os.makedirs(args.output, exist_ok=True)
++    output = os.path.join(args.output, module + '.wasm')
++    temp = tempfile.mkdtemp(prefix='solar2d-plugin-')
++    try:
++        objects = []
++        cpp = False
++        for index, source in enumerate(args.sources):
++            if not os.path.isfile(source):
++                fail("'%s' is not found" % source)
++            ext = os.path.splitext(source)[1].lower()
++            if ext in ('.o', '.a'):
++                objects.append(source)
++                cpp = True      # can't tell
++                continue
++            if ext not in ('.c', '.cc', '.cpp', '.cxx'):
++                fail("don't know how to compile '%s'" % source)
++            cpp = cpp or ext != '.c'
++            obj = os.path.join(temp, '%d_%s.o' % (index, os.path.basename(source)))
++            print('Compiling ' + source)
++            run([emcc if ext == '.c' else empp] + flags + ['-c', source, '-o', obj], args.verbose)
++            objects.append(obj)
++
++        # The C library comes from the engine. The C++ library is linked into the plugin, only the parts it uses.
++        # It keeps the engine small.
++        libraries = []
++        if cpp:
++            suffix = '' if args.exceptions else '-noexcept'
++            libraries = ['libc++' + suffix, 'libc++abi' + suffix]
++            run([tool('embuilder'), 'build'] + libraries + ['--pic'], args.verbose)
++            cache = subprocess.check_output([tool('em-config'), 'CACHE']).decode().strip()
++            folder = os.path.join(cache, 'sysroot', 'lib', 'wasm32-emscripten', 'pic')
++            libraries = [os.path.join(folder, name + '.a') for name in libraries]
++
++        merged = os.path.join(temp, 'plugin.o')
++        run([empp, '-r', '-Wno-emcc'] + objects + libraries + ['-o', merged], args.verbose)
++        ObjectFile(merged).make_private(open_function)
++
++        print('Linking ' + output)
++        run([empp, merged] + optimize + exceptions +
++            ['-s', 'ASSERTIONS=0', '-s', 'SIDE_MODULE=2', '-s', 'EXPORTED_FUNCTIONS=_' + open_function, '-o', output], args.verbose)
++    finally:
++        shutil.rmtree(temp, ignore_errors=True)
++
++    check_symbols(output, args.symbols, open_function)
++    print('Created %s (%d KB)' % (output, (os.path.getsize(output) + 1023) // 1024))
++
++    if args.package:
++        package = os.path.join(args.output, 'data.tgz')
++        with tarfile.open(package, 'w:gz') as archive:
++            archive.add(output, arcname=os.path.basename(output))
++        print('Created ' + package)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/platform/emscripten/plugin/build_plugin.sh b/platform/emscripten/plugin/build_plugin.sh
+new file mode 100755
+index 0000000..65830d1
+--- /dev/null
++++ b/platform/emscripten/plugin/build_plugin.sh
+@@ -0,0 +1,4 @@
++#!/bin/sh
++# Builds a Solar2D C/C++ plugin for HTML5. Run without arguments to see the options.
++# Run "source emsdk_env.sh" of Emscripten SDK 2.0.34 in the same terminal first.
++exec "${EMSDK_PYTHON:-python3}" "$(dirname "$0")/build_plugin.py" "$@"
+diff --git a/platform/emscripten/plugin/engine-symbols.txt b/platform/emscripten/plugin/engine-symbols.txt
+new file mode 100644
+index 0000000..95bf20a
+--- /dev/null
++++ b/platform/emscripten/plugin/engine-symbols.txt
+@@ -0,0 +1,1650 @@
++CoronaCommandBufferGetBaseAddress
++CoronaCommandBufferWriteNamedUniform
++CoronaCreateOrthoMatrix
++CoronaCreatePerspectiveMatrix
++CoronaCreateViewMatrix
++CoronaEventAdsRequestName
++CoronaEventDataKey
++CoronaEventErrorCodeKey
++CoronaEventGameNetworkName
++CoronaEventIsErrorKey
++CoronaEventNameKey
++CoronaEventPhaseKey
++CoronaEventPopupName
++CoronaEventProviderKey
++CoronaEventResponseKey
++CoronaEventTypeKey
++CoronaExternalFormatBPP
++CoronaExternalGetUserData
++CoronaExternalPushTexture
++CoronaGeometryRegisterVertexExtension
++CoronaGeometrySetComponentWriter
++CoronaGeometryUnregisterVertexExtension
++CoronaGroupObjectGetChild
++CoronaGroupObjectGetNumChildren
++CoronaLibraryCallFunction
++CoronaLibraryCallFunctionV
++CoronaLibraryCallMethod
++CoronaLibraryCallMethodV
++CoronaLibraryClassName
++CoronaLibraryInitialize
++CoronaLibraryNew
++CoronaLibraryNewWithFactory
++CoronaLibraryProviderDefine
++CoronaLibraryProviderNew
++CoronaLibraryPushProperty
++CoronaLibrarySetExtension
++CoronaLog
++CoronaLogV
++CoronaLuaCheckUserdata
++CoronaLuaDelete
++CoronaLuaDeleteRef
++CoronaLuaDispatchEvent
++CoronaLuaDispatchRuntimeEvent
++CoronaLuaDoBuffer
++CoronaLuaDoCall
++CoronaLuaDoFile
++CoronaLuaEqualRef
++CoronaLuaError
++CoronaLuaGetContext
++CoronaLuaGetCoronaThread
++CoronaLuaGetErrorHandler
++CoronaLuaInitializeContext
++CoronaLuaInitializeGCMetatable
++CoronaLuaInitializeMetatable
++CoronaLuaInsertPackageLoader
++CoronaLuaIsListener
++CoronaLuaLoad_re
++CoronaLuaLog
++CoronaLuaLogPrefix
++CoronaLuaLogPrefixV
++CoronaLuaLogV
++CoronaLuaNew
++CoronaLuaNewEvent
++CoronaLuaNewGCMetatable
++CoronaLuaNewMetatable
++CoronaLuaNewRef
++CoronaLuaNormalize
++CoronaLuaOpenModule
++CoronaLuaPropertyToJSON
++CoronaLuaPushModule
++CoronaLuaPushRuntime
++CoronaLuaPushUserdata
++CoronaLuaRegisterModuleLoader
++CoronaLuaRegisterModuleLoaders
++CoronaLuaRuntimeDispatchEvent
++CoronaLuaSetErrorHandler
++CoronaLuaToUserdata
++CoronaLuaWarning
++CoronaMemoryAcquireInterface
++CoronaMemoryBindLookupSlot
++CoronaMemoryCreateInterface
++CoronaMemoryPushLookupEncoding
++CoronaMemoryReleaseLookupSlot
++CoronaMultiplyMatrix4x4
++CoronaObjectGetAvailableSlot
++CoronaObjectGetParent
++CoronaObjectInvalidate
++CoronaObjectSendMessage
++CoronaObjectsBuildMethodStream
++CoronaObjectsPushCircle
++CoronaObjectsPushContainer
++CoronaObjectsPushEmbossedText
++CoronaObjectsPushEmitter
++CoronaObjectsPushGroup
++CoronaObjectsPushImage
++CoronaObjectsPushImageRect
++CoronaObjectsPushLine
++CoronaObjectsPushMesh
++CoronaObjectsPushPolygon
++CoronaObjectsPushRect
++CoronaObjectsPushRoundedRect
++CoronaObjectsPushSnapshot
++CoronaObjectsPushSprite
++CoronaObjectsPushText
++CoronaPluginLuaLoad_network
++CoronaRendererInvalidate
++CoronaRendererIssueCommand
++CoronaRendererReadStateBlock
++CoronaRendererRegisterCommand
++CoronaRendererRegisterStateBlock
++CoronaRendererWriteStateBlock
++CoronaShaderGetEffectDetail
++CoronaShaderGetVersion
++CoronaShaderRawDraw
++CoronaShaderRegisterEffectDataType
++CoronaShaderRegisterShellTransform
++CoronaShaderUnregisterEffectDataType
++CoronaShaderUnregisterShellTransform
++CoronaVerify
++CoronaVersionBuildString
++Emscripten_CreateWindowFramebuffer
++Emscripten_DestroyWindowFramebuffer
++Emscripten_GLES_CreateContext
++Emscripten_GLES_GetDrawableSize
++Emscripten_GLES_LoadLibrary
++Emscripten_GLES_MakeCurrent
++Emscripten_GLES_SwapWindow
++Emscripten_HandleCanvasResize
++Emscripten_UpdateWindowFramebuffer
++JSLuaFunctionRef
++JSLuaFunctionWrapper
++SDL_BlitCopy
++SDL_Blit_Slow
++SDL_EGL_DeleteContext
++SDL_EGL_GetProcAddress
++SDL_EGL_GetSwapInterval
++SDL_EGL_SetSwapInterval
++SDL_EGL_UnloadLibrary
++SDL_RLEAlphaBlit
++SDL_RLEBlit
++__THREW__
++__addtf3
++__asctime
++__ashlti3
++__ashrti3
++__call_sighandler
++__clock_gettime
++__ctype_b_loc
++__ctype_get_mb_cur_max
++__ctype_tolower_loc
++__ctype_toupper_loc
++__cxa_allocate_exception
++__cxa_atexit
++__cxa_begin_catch
++__cxa_call_unexpected
++__cxa_can_catch
++__cxa_current_primary_exception
++__cxa_decrement_exception_refcount
++__cxa_end_catch
++__cxa_find_matching_catch
++__cxa_find_matching_catch_2
++__cxa_find_matching_catch_3
++__cxa_free_exception
++__cxa_get_exception_ptr
++__cxa_increment_exception_refcount
++__cxa_is_pointer_type
++__cxa_rethrow
++__cxa_rethrow_primary_exception
++__cxa_thread_atexit
++__cxa_thread_atexit_impl
++__cxa_throw
++__cxa_uncaught_exceptions
++__divdc3
++__divsc3
++__divtf3
++__divti3
++__eqtf2
++__errno_location
++__extenddftf2
++__extendhfsf2
++__extendsftf2
++__fixdfti
++__fixsfti
++__fixtfdi
++__fixtfsi
++__fixtfti
++__fixunsdfti
++__fixunssfti
++__fixunstfdi
++__fixunstfsi
++__fixunstfti
++__floatditf
++__floatsitf
++__floattidf
++__floattisf
++__floattitf
++__floatunditf
++__floatunsitf
++__floatuntidf
++__floatuntisf
++__floatuntitf
++__fpclassify
++__fpclassifyf
++__getf2
++__gmtime_r
++__gnu_f2h_ieee
++__gnu_h2f_ieee
++__gttf2
++__heap_base
++__indirect_function_table
++__letf2
++__libc_current_sigrtmax
++__libc_current_sigrtmin
++__localtime_r
++__lshrti3
++__lttf2
++__memory_base
++__modti3
++__muldc3
++__muloti4
++__mulsc3
++__multf3
++__multi3
++__negti2
++__netf2
++__powidf2
++__powisf2
++__resumeException
++__small_fprintf
++__small_sprintf
++__small_vfprintf
++__small_vsnprintf
++__small_vsprintf
++__stack_pointer
++__stdio_close
++__stdio_read
++__stdio_seek
++__stdio_write
++__subtf3
++__syscall__newselect
++__syscall_access
++__syscall_chdir
++__syscall_chmod
++__syscall_dup
++__syscall_dup3
++__syscall_fchdir
++__syscall_fchmod
++__syscall_fchmodat
++__syscall_fcntl64
++__syscall_fstat64
++__syscall_fstatat64
++__syscall_ftruncate64
++__syscall_getcwd
++__syscall_getdents64
++__syscall_getegid32
++__syscall_geteuid32
++__syscall_getgid32
++__syscall_getuid32
++__syscall_ioctl
++__syscall_lstat64
++__syscall_mkdir
++__syscall_mmap2
++__syscall_munmap
++__syscall_open
++__syscall_openat
++__syscall_pipe
++__syscall_readlink
++__syscall_rename
++__syscall_rmdir
++__syscall_stat64
++__syscall_statfs64
++__syscall_symlink
++__syscall_truncate64
++__syscall_unlink
++__syscall_utimensat
++__table_base
++__threwValue
++__truncdfhf2
++__truncsfhf2
++__trunctfdf2
++__trunctfsf2
++__udivti3
++__umodti3
++__unordtf2
++__wasm_call_ctors
++_emscripten_throw_longjmp
++_get_daylight
++_get_timezone
++_get_tzname
++_pthread_cleanup_pop
++_pthread_cleanup_push
++abort
++abs
++access
++acos
++acosf
++acosh
++acoshf
++aligned_alloc
++asctime
++asctime_r
++asin
++asinf
++asinh
++asinhf
++asprintf
++atan
++atan2
++atan2f
++atanf
++atanh
++atanhf
++atof
++atoi
++atol
++atoll
++basename
++bcmp
++bcopy
++bsearch
++btowc
++bzero
++calloc
++cbrt
++cbrtf
++ceil
++ceilf
++chdir
++chmod
++clearerr
++clearerr_unlocked
++clock
++clock_gettime
++clock_settime
++close
++closedir
++copysign
++copysignf
++cos
++cosf
++cosh
++coshf
++creat
++ctime
++daylight
++difftime
++dirfd
++dirname
++div
++dup
++dup2
++dup3
++duplocale
++dynCall_iiiiiijj
++dynCall_iiiiij
++dynCall_iiiiijj
++dynCall_ji
++dynCall_jiiii
++dynCall_jiji
++dynCall_viijii
++eglBindAPI
++eglChooseConfig
++eglCreateContext
++eglCreateWindowSurface
++eglDestroyContext
++eglDestroySurface
++eglGetConfigAttrib
++eglGetDisplay
++eglGetError
++eglGetProcAddress
++eglInitialize
++eglMakeCurrent
++eglQueryString
++eglSwapBuffers
++eglSwapInterval
++eglTerminate
++eglWaitGL
++eglWaitNative
++emscripten_asm_const_int
++emscripten_builtin_free
++emscripten_builtin_malloc
++emscripten_builtin_memcpy
++emscripten_exit_fullscreen
++emscripten_exit_pointerlock
++emscripten_get_device_pixel_ratio
++emscripten_get_element_css_size
++emscripten_get_gamepad_status
++emscripten_get_heap_max
++emscripten_get_now
++emscripten_get_num_gamepads
++emscripten_glActiveTexture
++emscripten_glAttachShader
++emscripten_glBeginQueryEXT
++emscripten_glBindAttribLocation
++emscripten_glBindBuffer
++emscripten_glBindFramebuffer
++emscripten_glBindRenderbuffer
++emscripten_glBindTexture
++emscripten_glBindVertexArrayOES
++emscripten_glBlendColor
++emscripten_glBlendEquation
++emscripten_glBlendEquationSeparate
++emscripten_glBlendFunc
++emscripten_glBlendFuncSeparate
++emscripten_glBufferData
++emscripten_glBufferSubData
++emscripten_glCheckFramebufferStatus
++emscripten_glClear
++emscripten_glClearColor
++emscripten_glClearDepthf
++emscripten_glClearStencil
++emscripten_glColorMask
++emscripten_glCompileShader
++emscripten_glCompressedTexImage2D
++emscripten_glCompressedTexSubImage2D
++emscripten_glCopyTexImage2D
++emscripten_glCopyTexSubImage2D
++emscripten_glCreateProgram
++emscripten_glCreateShader
++emscripten_glCullFace
++emscripten_glDeleteBuffers
++emscripten_glDeleteFramebuffers
++emscripten_glDeleteProgram
++emscripten_glDeleteQueriesEXT
++emscripten_glDeleteRenderbuffers
++emscripten_glDeleteShader
++emscripten_glDeleteTextures
++emscripten_glDeleteVertexArraysOES
++emscripten_glDepthFunc
++emscripten_glDepthMask
++emscripten_glDepthRangef
++emscripten_glDetachShader
++emscripten_glDisable
++emscripten_glDisableVertexAttribArray
++emscripten_glDrawArrays
++emscripten_glDrawArraysInstancedANGLE
++emscripten_glDrawBuffersWEBGL
++emscripten_glDrawElements
++emscripten_glDrawElementsInstancedANGLE
++emscripten_glEnable
++emscripten_glEnableVertexAttribArray
++emscripten_glEndQueryEXT
++emscripten_glFinish
++emscripten_glFlush
++emscripten_glFramebufferRenderbuffer
++emscripten_glFramebufferTexture2D
++emscripten_glFrontFace
++emscripten_glGenBuffers
++emscripten_glGenFramebuffers
++emscripten_glGenQueriesEXT
++emscripten_glGenRenderbuffers
++emscripten_glGenTextures
++emscripten_glGenVertexArraysOES
++emscripten_glGenerateMipmap
++emscripten_glGetActiveAttrib
++emscripten_glGetActiveUniform
++emscripten_glGetAttachedShaders
++emscripten_glGetAttribLocation
++emscripten_glGetBooleanv
++emscripten_glGetBufferParameteriv
++emscripten_glGetError
++emscripten_glGetFloatv
++emscripten_glGetFramebufferAttachmentParameteriv
++emscripten_glGetIntegerv
++emscripten_glGetProgramInfoLog
++emscripten_glGetProgramiv
++emscripten_glGetQueryObjecti64vEXT
++emscripten_glGetQueryObjectivEXT
++emscripten_glGetQueryObjectui64vEXT
++emscripten_glGetQueryObjectuivEXT
++emscripten_glGetQueryivEXT
++emscripten_glGetRenderbufferParameteriv
++emscripten_glGetShaderInfoLog
++emscripten_glGetShaderPrecisionFormat
++emscripten_glGetShaderSource
++emscripten_glGetShaderiv
++emscripten_glGetString
++emscripten_glGetTexParameterfv
++emscripten_glGetTexParameteriv
++emscripten_glGetUniformLocation
++emscripten_glGetUniformfv
++emscripten_glGetUniformiv
++emscripten_glGetVertexAttribPointerv
++emscripten_glGetVertexAttribfv
++emscripten_glGetVertexAttribiv
++emscripten_glHint
++emscripten_glIsBuffer
++emscripten_glIsEnabled
++emscripten_glIsFramebuffer
++emscripten_glIsProgram
++emscripten_glIsQueryEXT
++emscripten_glIsRenderbuffer
++emscripten_glIsShader
++emscripten_glIsTexture
++emscripten_glIsVertexArrayOES
++emscripten_glLineWidth
++emscripten_glLinkProgram
++emscripten_glPixelStorei
++emscripten_glPolygonOffset
++emscripten_glQueryCounterEXT
++emscripten_glReadPixels
++emscripten_glReleaseShaderCompiler
++emscripten_glRenderbufferStorage
++emscripten_glSampleCoverage
++emscripten_glScissor
++emscripten_glShaderBinary
++emscripten_glShaderSource
++emscripten_glStencilFunc
++emscripten_glStencilFuncSeparate
++emscripten_glStencilMask
++emscripten_glStencilMaskSeparate
++emscripten_glStencilOp
++emscripten_glStencilOpSeparate
++emscripten_glTexImage2D
++emscripten_glTexParameterf
++emscripten_glTexParameterfv
++emscripten_glTexParameteri
++emscripten_glTexParameteriv
++emscripten_glTexSubImage2D
++emscripten_glUniform1f
++emscripten_glUniform1fv
++emscripten_glUniform1i
++emscripten_glUniform1iv
++emscripten_glUniform2f
++emscripten_glUniform2fv
++emscripten_glUniform2i
++emscripten_glUniform2iv
++emscripten_glUniform3f
++emscripten_glUniform3fv
++emscripten_glUniform3i
++emscripten_glUniform3iv
++emscripten_glUniform4f
++emscripten_glUniform4fv
++emscripten_glUniform4i
++emscripten_glUniform4iv
++emscripten_glUniformMatrix2fv
++emscripten_glUniformMatrix3fv
++emscripten_glUniformMatrix4fv
++emscripten_glUseProgram
++emscripten_glValidateProgram
++emscripten_glVertexAttrib1f
++emscripten_glVertexAttrib1fv
++emscripten_glVertexAttrib2f
++emscripten_glVertexAttrib2fv
++emscripten_glVertexAttrib3f
++emscripten_glVertexAttrib3fv
++emscripten_glVertexAttrib4f
++emscripten_glVertexAttrib4fv
++emscripten_glVertexAttribDivisorANGLE
++emscripten_glVertexAttribPointer
++emscripten_glViewport
++emscripten_has_asyncify
++emscripten_longjmp
++emscripten_memcpy_big
++emscripten_random
++emscripten_request_fullscreen_strategy
++emscripten_request_pointerlock
++emscripten_resize_heap
++emscripten_run_script
++emscripten_run_script_int
++emscripten_run_script_string
++emscripten_sample_gamepad_data
++emscripten_scan_stack
++emscripten_set_beforeunload_callback_on_thread
++emscripten_set_blur_callback_on_thread
++emscripten_set_canvas_element_size
++emscripten_set_element_css_size
++emscripten_set_focus_callback_on_thread
++emscripten_set_fullscreenchange_callback_on_thread
++emscripten_set_gamepadconnected_callback_on_thread
++emscripten_set_gamepaddisconnected_callback_on_thread
++emscripten_set_keydown_callback_on_thread
++emscripten_set_keypress_callback_on_thread
++emscripten_set_keyup_callback_on_thread
++emscripten_set_main_loop_arg
++emscripten_set_mousedown_callback_on_thread
++emscripten_set_mouseenter_callback_on_thread
++emscripten_set_mouseleave_callback_on_thread
++emscripten_set_mousemove_callback_on_thread
++emscripten_set_mouseup_callback_on_thread
++emscripten_set_pointerlockchange_callback_on_thread
++emscripten_set_resize_callback_on_thread
++emscripten_set_touchcancel_callback_on_thread
++emscripten_set_touchend_callback_on_thread
++emscripten_set_touchmove_callback_on_thread
++emscripten_set_touchstart_callback_on_thread
++emscripten_set_visibilitychange_callback_on_thread
++emscripten_set_wheel_callback_on_thread
++emscripten_sleep
++environ
++environ_get
++environ_sizes_get
++erf
++erfc
++erfcf
++erff
++exit
++exp
++exp10
++exp10f
++exp10l
++exp2
++exp2f
++exp2l
++expf
++expm1
++expm1f
++fabs
++fabsf
++fchdir
++fchmod
++fchmodat
++fclose
++fcntl
++fd_close
++fd_fdstat_get
++fd_pread
++fd_pwrite
++fd_read
++fd_seek
++fd_sync
++fd_write
++fdim
++fdimf
++fdopen
++fdopendir
++feclearexcept
++fegetenv
++fegetexceptflag
++fegetround
++feholdexcept
++feof
++feof_unlocked
++feraiseexcept
++ferror
++ferror_unlocked
++fesetenv
++fesetexceptflag
++fesetround
++fetestexcept
++feupdateenv
++fflush
++fflush_unlocked
++ffs
++ffsl
++ffsll
++fgetc
++fgetc_unlocked
++fgetln
++fgetpos
++fgets
++fgets_unlocked
++fileno
++fileno_unlocked
++finite
++finitef
++fiprintf
++flockfile
++floor
++floorf
++fma
++fmaf
++fmax
++fmaxf
++fmaxl
++fmemopen
++fmin
++fminf
++fminl
++fmod
++fmodf
++fmodl
++fopen
++fprintf
++fputc
++fputc_unlocked
++fputs
++fputs_unlocked
++fread
++fread_unlocked
++free
++freelocale
++freopen
++frexp
++frexpf
++fscanf
++fseek
++fseeko
++fsetpos
++fstat
++fstatat
++fsync
++ftell
++ftello
++ftruncate
++ftrylockfile
++funlockfile
++fwrite
++fwrite_unlocked
++getTempRet0
++get_current_dir_name
++getc
++getc_unlocked
++getchar
++getchar_unlocked
++getcwd
++getdelim
++getdents
++getegid
++getenv
++geteuid
++getgid
++getline
++getopt
++getpagesize
++getpid
++getppid
++gettimeofday
++getuid
++glActiveTexture
++glAttachShader
++glBegin
++glBeginQueryEXT
++glBindAttribLocation
++glBindBuffer
++glBindFramebuffer
++glBindRenderbuffer
++glBindTexture
++glBindVertexArray
++glBindVertexArrayOES
++glBlendColor
++glBlendEquation
++glBlendEquationSeparate
++glBlendFunc
++glBlendFuncSeparate
++glBufferData
++glBufferSubData
++glCheckFramebufferStatus
++glClear
++glClearColor
++glClearDepth
++glClearDepthf
++glClearStencil
++glColorMask
++glCompileShader
++glCompressedTexImage2D
++glCompressedTexSubImage2D
++glCopyTexImage2D
++glCopyTexSubImage2D
++glCreateProgram
++glCreateShader
++glCullFace
++glDeleteBuffers
++glDeleteFramebuffers
++glDeleteProgram
++glDeleteQueriesEXT
++glDeleteRenderbuffers
++glDeleteShader
++glDeleteTextures
++glDeleteVertexArrays
++glDeleteVertexArraysOES
++glDepthFunc
++glDepthMask
++glDepthRange
++glDepthRangef
++glDetachShader
++glDisable
++glDisableVertexAttribArray
++glDrawArrays
++glDrawArraysInstanced
++glDrawArraysInstancedANGLE
++glDrawArraysInstancedARB
++glDrawArraysInstancedEXT
++glDrawArraysInstancedNV
++glDrawBuffers
++glDrawBuffersEXT
++glDrawBuffersWEBGL
++glDrawElements
++glDrawElementsInstanced
++glDrawElementsInstancedANGLE
++glDrawElementsInstancedARB
++glDrawElementsInstancedEXT
++glDrawElementsInstancedNV
++glEnable
++glEnableVertexAttribArray
++glEndQueryEXT
++glFinish
++glFlush
++glFramebufferRenderbuffer
++glFramebufferTexture2D
++glFrontFace
++glGenBuffers
++glGenFramebuffers
++glGenQueriesEXT
++glGenRenderbuffers
++glGenTextures
++glGenVertexArrays
++glGenVertexArraysOES
++glGenerateMipmap
++glGetActiveAttrib
++glGetActiveUniform
++glGetAttachedShaders
++glGetAttribLocation
++glGetBooleanv
++glGetBufferParameteriv
++glGetError
++glGetFloatv
++glGetFramebufferAttachmentParameteriv
++glGetIntegerv
++glGetProgramInfoLog
++glGetProgramiv
++glGetQueryObjecti64vEXT
++glGetQueryObjectivEXT
++glGetQueryObjectui64vEXT
++glGetQueryObjectuivEXT
++glGetQueryivEXT
++glGetRenderbufferParameteriv
++glGetShaderInfoLog
++glGetShaderPrecisionFormat
++glGetShaderSource
++glGetShaderiv
++glGetString
++glGetTexParameterfv
++glGetTexParameteriv
++glGetUniformLocation
++glGetUniformfv
++glGetUniformiv
++glGetVertexAttribPointerv
++glGetVertexAttribfv
++glGetVertexAttribiv
++glHint
++glIsBuffer
++glIsEnabled
++glIsFramebuffer
++glIsProgram
++glIsQueryEXT
++glIsRenderbuffer
++glIsShader
++glIsTexture
++glIsVertexArray
++glIsVertexArrayOES
++glLineWidth
++glLinkProgram
++glLoadIdentity
++glMatrixMode
++glMultiDrawArrays
++glMultiDrawArraysANGLE
++glMultiDrawArraysInstancedANGLE
++glMultiDrawArraysInstancedWEBGL
++glMultiDrawArraysWEBGL
++glMultiDrawElements
++glMultiDrawElementsANGLE
++glMultiDrawElementsInstancedANGLE
++glMultiDrawElementsInstancedWEBGL
++glMultiDrawElementsWEBGL
++glPixelStorei
++glPolygonOffset
++glQueryCounterEXT
++glReadPixels
++glReleaseShaderCompiler
++glRenderbufferStorage
++glSampleCoverage
++glScissor
++glShaderBinary
++glShaderSource
++glStencilFunc
++glStencilFuncSeparate
++glStencilMask
++glStencilMaskSeparate
++glStencilOp
++glStencilOpSeparate
++glTexImage2D
++glTexParameterf
++glTexParameterfv
++glTexParameteri
++glTexParameteriv
++glTexSubImage2D
++glUniform1f
++glUniform1fv
++glUniform1i
++glUniform1iv
++glUniform2f
++glUniform2fv
++glUniform2i
++glUniform2iv
++glUniform3f
++glUniform3fv
++glUniform3i
++glUniform3iv
++glUniform4f
++glUniform4fv
++glUniform4i
++glUniform4iv
++glUniformMatrix2fv
++glUniformMatrix3fv
++glUniformMatrix4fv
++glUseProgram
++glValidateProgram
++glVertexAttrib1f
++glVertexAttrib1fv
++glVertexAttrib2f
++glVertexAttrib2fv
++glVertexAttrib3f
++glVertexAttrib3fv
++glVertexAttrib4f
++glVertexAttrib4fv
++glVertexAttribDivisor
++glVertexAttribDivisorANGLE
++glVertexAttribDivisorARB
++glVertexAttribDivisorEXT
++glVertexAttribDivisorNV
++glVertexAttribPointer
++glVertexPointer
++glViewport
++gmtime
++hypot
++hypotf
++ilogb
++ilogbf
++imaxabs
++imaxdiv
++index
++inflateInit_
++invoke_diii
++invoke_fiii
++invoke_i
++invoke_ii
++invoke_iii
++invoke_iiii
++invoke_iiiii
++invoke_iiiiid
++invoke_iiiiii
++invoke_iiiiiii
++invoke_iiiiiiii
++invoke_iiiiiiiiiii
++invoke_iiiiiiiiiiii
++invoke_iiiiiiiiiiiii
++invoke_iiiiij
++invoke_jiiii
++invoke_v
++invoke_vi
++invoke_vii
++invoke_viii
++invoke_viiii
++invoke_viiiiii
++invoke_viiiiiii
++invoke_viiiiiiiiii
++invoke_viiiiiiiiiiiiiii
++iprintf
++isalnum
++isalnum_l
++isalpha
++isalpha_l
++isascii
++isatty
++isblank
++isblank_l
++iscntrl
++iscntrl_l
++isdigit
++isdigit_l
++isgraph
++isgraph_l
++islower
++islower_l
++isprint
++isprint_l
++ispunct
++ispunct_l
++isspace
++isspace_l
++isupper
++isupper_l
++iswalnum
++iswalpha
++iswalpha_l
++iswblank
++iswblank_l
++iswcntrl
++iswcntrl_l
++iswctype
++iswdigit
++iswdigit_l
++iswgraph
++iswlower
++iswlower_l
++iswprint
++iswprint_l
++iswpunct
++iswpunct_l
++iswspace
++iswspace_l
++iswupper
++iswupper_l
++iswxdigit
++iswxdigit_l
++isxdigit
++isxdigit_l
++jpeg_CreateDecompress
++jpeg_destroy_decompress
++jpeg_finish_decompress
++jpeg_idct_1x1
++jpeg_idct_2x2
++jpeg_idct_4x4
++jpeg_read_header
++jpeg_read_scanlines
++jpeg_resync_to_restart
++jpeg_start_decompress
++jpeg_std_error
++jpeg_stdio_src
++jsAlertCallback
++jsAudioCountAllFreeChannels
++jsAudioCountReservedChannels
++jsAudioCountTotalChannels
++jsAudioCountUnreservedFreeChannels
++jsAudioDecode
++jsAudioFadeChannel
++jsAudioFindFreeChannel
++jsAudioGet
++jsAudioGetMasterVolume
++jsAudioGetMaxVolumeChannel
++jsAudioGetMinVolumeChannel
++jsAudioGetTotalTime
++jsAudioGetVolume
++jsAudioInit
++jsAudioIsActiveChannel
++jsAudioIsPlaying
++jsAudioPause
++jsAudioPlay
++jsAudioRecorderCallback
++jsAudioRecorderInit
++jsAudioRecorderStart
++jsAudioRecorderStop
++jsAudioReserveChannels
++jsAudioResume
++jsAudioResumePlayer
++jsAudioRewind
++jsAudioSeek
++jsAudioSetMasterVolume
++jsAudioSetMaxVolumeChannel
++jsAudioSetMinVolumeChannel
++jsAudioSetPitch
++jsAudioSetVolume
++jsAudioStop
++jsAudioStopWithDelay
++jsAudioSuspendPlayer
++jsCPluginFind
++jsCPluginGetError
++jsCPluginPreload
++jsContextConfig
++jsContextGetIntModuleItem
++jsContextGetWindowHeight
++jsContextGetWindowWidth
++jsContextInit
++jsContextLoadFonts
++jsContextMountFS
++jsContextResizeNativeObjects
++jsContextSetClearColor
++jsContextSyncFS
++jsContextUnlockAudio
++jsDeleteObject
++jsDeletePreference
++jsDisplayObjectCreate
++jsDisplayObjectDelete
++jsDisplayObjectGetVisible
++jsDisplayObjectHasBackground
++jsDisplayObjectSetBounds
++jsDisplayObjectSetVisible
++jsDisplayObjectShowControls
++jsDisplayObjectsetBackgroundColor
++jsEmscriptenBitmapSaveImage
++jsEnableKeyboard
++jsFreeData
++jsGetLanguage
++jsGetLocaleCountry
++jsGetLocaleLanguage
++jsGetPreference
++jsImageProviderCreate
++jsImageProviderHide
++jsImageProviderShow
++jsNetworkDispatch
++jsNetworkRequest
++jsOnSoundEnded
++jsOpenURL
++jsRenderText
++jsSetActivityIndicator
++jsSetPreference
++jsShowAlert
++jsTextBoxCallback
++jsTextFieldGetAlign
++jsTextFieldGetEditable
++jsTextFieldGetFontSize
++jsTextFieldGetInputType
++jsTextFieldGetIntProperty
++jsTextFieldGetSecure
++jsTextFieldGetStringProperty
++jsTextFieldGetValue
++jsTextFieldInitialize
++jsTextFieldSetAlign
++jsTextFieldSetColor
++jsTextFieldSetEditable
++jsTextFieldSetFont
++jsTextFieldSetFontSize
++jsTextFieldSetInputType
++jsTextFieldSetPlaceholder
++jsTextFieldSetSecure
++jsTextFieldSetValue
++jsVideoCallback
++jsVideoCurrentTime
++jsVideoInit
++jsVideoIsMuted
++jsVideoLoad
++jsVideoMuted
++jsVideoPause
++jsVideoPlay
++jsVideoRecorderCallback
++jsVideoSeek
++jsVideoTotalTime
++jsWebViewOpen
++labs
++ldexp
++ldexpf
++ldiv
++lgamma
++lgamma_r
++lgammaf
++lgammaf_r
++lgammal_r
++link
++llabs
++lldiv
++llrint
++llrintf
++llround
++llroundf
++llvm_eh_typeid_for
++localeconv
++localtime
++log
++log10
++log10f
++log10l
++log1p
++log1pf
++log2
++log2f
++log2l
++logb
++logbf
++logbl
++logf
++lrint
++lrintf
++lround
++lroundf
++lseek
++lstat
++luaL_addlstring
++luaL_addstring
++luaL_addvalue
++luaL_argerror
++luaL_buffinit
++luaL_callmeta
++luaL_checkany
++luaL_checkinteger
++luaL_checklstring
++luaL_checknumber
++luaL_checkoption
++luaL_checkstack
++luaL_checktype
++luaL_checkudata
++luaL_error
++luaL_findtable
++luaL_getmetafield
++luaL_gsub
++luaL_loadbuffer
++luaL_loadfile
++luaL_loadstring
++luaL_newmetatable
++luaL_newstate
++luaL_openlib
++luaL_openlibs
++luaL_optinteger
++luaL_optlstring
++luaL_optnumber
++luaL_prepbuffer
++luaL_pushresult
++luaL_ref
++luaL_register
++luaL_typerror
++luaL_unref
++luaL_where
++luaU_undump
++luaY_parser
++lua_atpanic
++lua_call
++lua_checkstack
++lua_close
++lua_concat
++lua_cpcall
++lua_createtable
++lua_dump
++lua_equal
++lua_error
++lua_gc
++lua_getallocf
++lua_getfenv
++lua_getfield
++lua_gethook
++lua_gethookcount
++lua_gethookmask
++lua_getinfo
++lua_getlevelcounts
++lua_getlevelid
++lua_getlocal
++lua_getmetatable
++lua_getstack
++lua_gettable
++lua_gettop
++lua_getupvalue
++lua_insert
++lua_iscfunction
++lua_isnumber
++lua_isstring
++lua_isuserdata
++lua_lessthan
++lua_load
++lua_newstate
++lua_newthread
++lua_newuserdata
++lua_next
++lua_objlen
++lua_pcall
++lua_pushboolean
++lua_pushcclosure
++lua_pushfstring
++lua_pushinteger
++lua_pushlightuserdata
++lua_pushlstring
++lua_pushnil
++lua_pushnumber
++lua_pushstring
++lua_pushthread
++lua_pushvalue
++lua_pushvfstring
++lua_rawequal
++lua_rawget
++lua_rawgeti
++lua_rawset
++lua_rawseti
++lua_remove
++lua_replace
++lua_resume
++lua_setallocf
++lua_setbookmarkf
++lua_setfenv
++lua_setfield
++lua_sethook
++lua_setlevel
++lua_setlevelid
++lua_setlocal
++lua_setmetatable
++lua_settable
++lua_settop
++lua_setupvalue
++lua_status
++lua_toboolean
++lua_tocfunction
++lua_tointeger
++lua_tolstring
++lua_tonumber
++lua_topointer
++lua_tothread
++lua_touserdata
++lua_type
++lua_typename
++lua_xmove
++lua_yield
++luaopen_base
++luaopen_coronabaselib
++luaopen_debug
++luaopen_io
++luaopen_lpeg
++luaopen_math
++luaopen_os
++luaopen_package
++luaopen_string
++luaopen_table
++main
++malloc
++mblen
++mbrlen
++mbrtowc
++mbsnrtowcs
++mbsrtowcs
++mbstowcs
++mbtowc
++memalign
++memccpy
++memchr
++memcmp
++memcpy
++memmem
++memmove
++memory
++mempcpy
++memrchr
++memset
++mkdir
++mkdtemp
++mkstemp
++mkstemps
++mktemp
++mktime
++mmap
++modf
++modff
++mprotect
++munmap
++nan
++nanf
++nanosleep
++nearbyint
++nearbyintf
++newlocale
++nextafter
++nextafterf
++nexttoward
++nexttowardf
++open
++opendir
++optarg
++opterr
++optind
++optopt
++pathconf
++pause
++perror
++pipe
++pipe2
++png_create_info_struct
++png_create_read_struct
++png_create_struct_2
++png_default_flush
++png_default_read_data
++png_default_write_data
++png_destroy_read_struct
++png_destroy_struct_2
++png_error
++png_free
++png_get_bit_depth
++png_get_color_type
++png_get_image_height
++png_get_image_width
++png_get_rowbytes
++png_get_valid
++png_init_io
++png_malloc
++png_read_image
++png_read_info
++png_read_update_info
++png_set_error_fn
++png_set_expand_gray_1_2_4_to_8
++png_set_filler
++png_set_gray_to_rgb
++png_set_mem_fn
++png_set_palette_to_rgb
++png_set_read_fn
++png_set_strip_16
++png_set_tRNS_to_alpha
++png_set_write_fn
++png_warning
++png_zalloc
++png_zfree
++posix_memalign
++pow
++pow10
++pow10f
++pow10l
++powf
++pread
++printf
++pselect
++pthread_cond_broadcast
++pthread_cond_destroy
++pthread_cond_init
++pthread_cond_signal
++pthread_cond_timedwait
++pthread_cond_wait
++pthread_condattr_destroy
++pthread_condattr_getclock
++pthread_condattr_getpshared
++pthread_condattr_init
++pthread_condattr_setclock
++pthread_condattr_setpshared
++pthread_create
++pthread_detach
++pthread_equal
++pthread_exit
++pthread_getattr_np
++pthread_getspecific
++pthread_join
++pthread_key_create
++pthread_key_delete
++pthread_mutex_consistent
++pthread_mutex_destroy
++pthread_mutex_init
++pthread_mutex_lock
++pthread_mutex_timedlock
++pthread_mutex_trylock
++pthread_mutex_unlock
++pthread_mutexattr_destroy
++pthread_mutexattr_getprotocol
++pthread_mutexattr_getpshared
++pthread_mutexattr_getrobust
++pthread_mutexattr_gettype
++pthread_mutexattr_init
++pthread_mutexattr_setprotocol
++pthread_mutexattr_setpshared
++pthread_mutexattr_settype
++pthread_once
++pthread_rwlock_destroy
++pthread_rwlock_init
++pthread_rwlock_rdlock
++pthread_rwlock_timedrdlock
++pthread_rwlock_timedwrlock
++pthread_rwlock_tryrdlock
++pthread_rwlock_trywrlock
++pthread_rwlock_unlock
++pthread_rwlock_wrlock
++pthread_rwlockattr_destroy
++pthread_rwlockattr_getpshared
++pthread_rwlockattr_init
++pthread_rwlockattr_setpshared
++pthread_self
++pthread_setcancelstate
++pthread_setcanceltype
++pthread_setspecific
++pthread_sigmask
++putc
++putc_unlocked
++putchar
++putchar_unlocked
++putenv
++puts
++pwrite
++qsort
++raise
++rand
++rand_r
++random
++read
++readdir
++readdir_r
++readlink
++realloc
++realpath
++remainder
++remainderf
++remove
++remquo
++remquof
++rename
++rewind
++rewinddir
++rindex
++rint
++rintf
++rmdir
++round
++roundf
++saveSetjmp
++scalbln
++scalblnf
++scalbn
++scalbnf
++scalbnl
++scanf
++sched_yield
++seekdir
++select
++setTempRet0
++setThrew
++setbuf
++setbuffer
++setenv
++setlinebuf
++setlocale
++setvbuf
++sigaction
++sigaddset
++sigdelset
++sigemptyset
++sigfillset
++sigismember
++signal
++signgam
++sigprocmask
++sin
++sincos
++sincosf
++sinf
++sinh
++sinhf
++siprintf
++sleep
++snprintf
++sprintf
++sqrt
++sqrtf
++srand
++srandom
++sscanf
++stackAlloc
++stackRestore
++stackSave
++stat
++statvfs
++stderr
++stdin
++stdout
++stpcpy
++stpncpy
++strcasecmp
++strcasecmp_l
++strcasestr
++strcat
++strchr
++strchrnul
++strcmp
++strcoll
++strcoll_l
++strcpy
++strcspn
++strdup
++strerror
++strerror_l
++strerror_r
++strftime
++strftime_l
++strlcat
++strlcpy
++strlen
++strncasecmp
++strncasecmp_l
++strncat
++strncmp
++strncpy
++strndup
++strnlen
++strpbrk
++strrchr
++strsep
++strsignal
++strspn
++strstr
++strtod
++strtod_l
++strtof
++strtof_l
++strtoimax
++strtok
++strtok_r
++strtol
++strtold
++strtold_l
++strtoll
++strtoll_l
++strtoul
++strtoull
++strtoull_l
++strtoumax
++strxfrm
++strxfrm_l
++swprintf
++symlink
++sysconf
++system
++tan
++tanf
++tanh
++tanhf
++telldir
++testSetjmp
++tgamma
++tgammaf
++time
++timezone
++tmpfile
++toascii
++tolower
++tolower_l
++toupper
++toupper_l
++towctrans
++towlower
++towlower_l
++towupper
++towupper_l
++trunc
++truncate
++truncf
++tzname
++umask
++ungetc
++unlink
++unsetenv
++uselocale
++usleep
++utime
++utimensat
++valloc
++vasprintf
++vfiprintf
++vfprintf
++vfscanf
++vprintf
++vscanf
++vsiprintf
++vsniprintf
++vsnprintf
++vsprintf
++vsscanf
++wcrtomb
++wcscoll_l
++wcslen
++wcsnrtombs
++wcstod
++wcstof
++wcstoimax
++wcstol
++wcstold
++wcstoll
++wcstombs
++wcstoul
++wcstoull
++wcstoumax
++wcsxfrm_l
++wctob
++wctomb
++wctrans
++wctype
++wmemchr
++wmemcmp
++wmemcpy
++wmemmove
++wmemset
++write
++zcalloc
++zcfree
+diff --git a/platform/emscripten/plugin/libc-exports.txt b/platform/emscripten/plugin/libc-exports.txt
+new file mode 100644
+index 0000000..1a0d126
+--- /dev/null
++++ b/platform/emscripten/plugin/libc-exports.txt
+@@ -0,0 +1,73 @@
++# C library functions the plugin-capable HTML5 engine offers to C/C++ plugins.
++#
++# A plugin (.wasm side module) has no C library of its own: whatever it calls is taken from the engine.
++# The linker throws away anything that is not used, so every function a plugin may call has to be named.
++# Lua and Corona API functions are not listed: gmake/engine_exports.py reads them from the built libraries.
++# libc++ and libc++abi are linked into the plugin that needs them.
++#
++# One or more names per line, without a leading underscore. Adding a name makes the engine slightly bigger.
++# After a change, rebuild the web template: it regenerates engine-symbols.txt, which build_plugin.py checks.
++
++__ctype_b_loc __ctype_get_mb_cur_max __ctype_tolower_loc __ctype_toupper_loc __errno_location __fpclassify
++__fpclassifyf __libc_current_sigrtmax __libc_current_sigrtmin __small_fprintf __small_sprintf __small_vfprintf
++__small_vsnprintf __small_vsprintf _pthread_cleanup_pop _pthread_cleanup_push abs access acos acosf acosh
++acoshf aligned_alloc asctime asctime_r asin asinf asinh asinhf asprintf atan atan2 atan2f atanf atanh atanhf
++atof atoi atol atoll basename bcmp bcopy bsearch btowc bzero calloc cbrt cbrtf ceil ceilf chdir chmod clearerr
++clearerr_unlocked clock_settime close closedir copysign copysignf cos cosf cosh coshf creat ctime daylight
++dirfd dirname div dup dup2 dup3 duplocale emscripten_builtin_memcpy emscripten_scan_stack environ erf erfc
++erfcf erff exp exp10 exp10f exp10l exp2 exp2f exp2l expf expm1 expm1f fabs fabsf fchdir fchmod fchmodat fclose
++fcntl fdim fdimf fdopen fdopendir feclearexcept fegetenv fegetexceptflag fegetround feholdexcept feof
++feof_unlocked feraiseexcept ferror ferror_unlocked fesetenv fesetexceptflag fesetround fetestexcept
++feupdateenv fflush fflush_unlocked ffs ffsl ffsll fgetc fgetc_unlocked fgetln fgetpos fgets fgets_unlocked
++fileno fileno_unlocked finite finitef fiprintf flockfile floor floorf fma fmaf fmax fmaxf fmaxl fmemopen fmin
++fminf fminl fmod fmodf fmodl fopen fprintf fputc fputc_unlocked fputs fputs_unlocked fread fread_unlocked free
++freelocale freopen frexp frexpf fscanf fseek fseeko fsetpos fstat fstatat fsync ftell ftello ftruncate
++ftrylockfile funlockfile fwrite fwrite_unlocked get_current_dir_name getc getc_unlocked getchar
++getchar_unlocked getcwd getdelim getdents getegid getenv geteuid getgid getline getopt getpagesize getpid
++getppid getuid gmtime hypot hypotf ilogb ilogbf imaxabs imaxdiv index iprintf isalnum isalnum_l isalpha
++isalpha_l isascii isatty isblank isblank_l iscntrl iscntrl_l isdigit isdigit_l isgraph isgraph_l islower
++islower_l isprint isprint_l ispunct ispunct_l isspace isspace_l isupper isupper_l iswalnum iswalpha iswalpha_l
++iswblank iswblank_l iswcntrl iswcntrl_l iswctype iswdigit iswdigit_l iswgraph iswlower iswlower_l iswprint
++iswprint_l iswpunct iswpunct_l iswspace iswspace_l iswupper iswupper_l iswxdigit iswxdigit_l isxdigit
++isxdigit_l labs ldexp ldexpf ldiv lgamma lgamma_r lgammaf lgammaf_r lgammal_r link llabs lldiv llrint llrintf
++llround llroundf localeconv localtime log log10 log10f log10l log1p log1pf log2 log2f log2l logb logbf logbl
++logf lrint lrintf lround lroundf lseek lstat malloc mblen mbrlen mbrtowc mbsnrtowcs mbsrtowcs mbstowcs mbtowc
++memalign memccpy memchr memcmp memcpy memmem memmove mempcpy memrchr memset mkdir mkdtemp mkstemp mkstemps
++mktemp mmap modf modff mprotect munmap nan nanf nanosleep nearbyint nearbyintf newlocale nextafter nextafterf
++nexttoward nexttowardf open opendir optarg opterr optind optopt pathconf pause perror pipe pipe2
++posix_memalign pow pow10 pow10f pow10l powf pread printf pselect pthread_cond_broadcast pthread_cond_destroy
++pthread_cond_init pthread_cond_signal pthread_cond_timedwait pthread_cond_wait pthread_condattr_destroy
++pthread_condattr_getclock pthread_condattr_getpshared pthread_condattr_init pthread_condattr_setclock
++pthread_condattr_setpshared pthread_create pthread_detach pthread_equal pthread_exit pthread_getattr_np
++pthread_getspecific pthread_join pthread_key_create pthread_key_delete pthread_mutex_consistent
++pthread_mutex_destroy pthread_mutex_init pthread_mutex_lock pthread_mutex_timedlock pthread_mutex_trylock
++pthread_mutex_unlock pthread_mutexattr_destroy pthread_mutexattr_getprotocol pthread_mutexattr_getpshared
++pthread_mutexattr_getrobust pthread_mutexattr_gettype pthread_mutexattr_init pthread_mutexattr_setprotocol
++pthread_mutexattr_setpshared pthread_mutexattr_settype pthread_once pthread_rwlock_destroy pthread_rwlock_init
++pthread_rwlock_rdlock pthread_rwlock_timedrdlock pthread_rwlock_timedwrlock pthread_rwlock_tryrdlock
++pthread_rwlock_trywrlock pthread_rwlock_unlock pthread_rwlock_wrlock pthread_rwlockattr_destroy
++pthread_rwlockattr_getpshared pthread_rwlockattr_init pthread_rwlockattr_setpshared pthread_self
++pthread_setcancelstate pthread_setcanceltype pthread_setspecific pthread_sigmask putc putc_unlocked putchar
++putchar_unlocked putenv puts pwrite qsort raise rand rand_r random read readdir readdir_r readlink realloc
++realpath remainder remainderf remove remquo remquof rename rewind rewinddir rindex rint rintf rmdir round
++roundf scalbln scalblnf scalbn scalbnf scalbnl scanf sched_yield seekdir select setbuf setbuffer setenv
++setlinebuf setlocale setvbuf sigaction sigaddset sigdelset sigemptyset sigfillset sigismember signal signgam
++sigprocmask sin sincos sincosf sinf sinh sinhf siprintf sleep snprintf sprintf sqrt sqrtf srand srandom sscanf
++stat statvfs stderr stdin stdout stpcpy stpncpy strcasecmp strcasecmp_l strcasestr strcat strchr strchrnul
++strcmp strcoll strcoll_l strcpy strcspn strdup strerror strerror_l strerror_r strlcat strlcpy strlen
++strncasecmp strncasecmp_l strncat strncmp strncpy strndup strnlen strpbrk strrchr strsep strsignal strspn
++strstr strtod strtod_l strtof strtof_l strtoimax strtok strtok_r strtol strtold strtold_l strtoll strtoll_l
++strtoul strtoull strtoull_l strtoumax strxfrm strxfrm_l swprintf symlink sysconf tan tanf tanh tanhf telldir
++tgamma tgammaf timezone tmpfile toascii tolower tolower_l toupper toupper_l towctrans towlower towlower_l
++towupper towupper_l trunc truncate truncf tzname umask ungetc unlink unsetenv uselocale usleep utimensat
++valloc vasprintf vfiprintf vfprintf vfscanf vprintf vscanf vsiprintf vsniprintf vsnprintf vsprintf vsscanf
++wcrtomb wcscoll_l wcslen wcsnrtombs wcstod wcstof wcstoimax wcstol wcstold wcstoll wcstombs wcstoul wcstoull
++wcstoumax wcsxfrm_l wctob wctomb wctrans wctype wmemchr wmemcmp wmemcpy wmemmove wmemset write
++
++# Called by compiler generated code: 128 bit integers, long double, half float, complex numbers
++__addtf3 __ashlti3 __ashrti3 __divdc3 __divsc3 __divtf3 __divti3 __eqtf2 __extenddftf2 __extendhfsf2
++__extendsftf2 __fixdfti __fixsfti __fixtfdi __fixtfsi __fixtfti __fixunsdfti __fixunssfti __fixunstfdi
++__fixunstfsi __fixunstfti __floatditf __floatsitf __floattidf __floattisf __floattitf __floatunditf
++__floatunsitf __floatuntidf __floatuntisf __floatuntitf __getf2 __gnu_f2h_ieee __gnu_h2f_ieee __gttf2 __letf2
++__lshrti3 __lttf2 __modti3 __muldc3 __muloti4 __mulsc3 __multf3 __multi3 __negti2 __netf2 __powidf2 __powisf2
++__subtf3 __truncdfhf2 __truncsfhf2 __trunctfdf2 __trunctfsf2 __udivti3 __umodti3 __unordtf2
+diff --git a/platform/emscripten/plugin/samples/app/build.settings b/platform/emscripten/plugin/samples/app/build.settings
+new file mode 100644
+index 0000000..acc54b9
+--- /dev/null
++++ b/platform/emscripten/plugin/samples/app/build.settings
+@@ -0,0 +1,11 @@
++settings =
++{
++	orientation = { default = "portrait", supported = { "portrait" } },
++	plugins =
++	{
++		-- Built with "build_plugin ... --package" and copied to
++		-- Solar2DPlugins/com.solar2d.samples/plugin.samplec/web/data.tgz
++		["plugin.samplec"] = { publisherId = "com.solar2d.samples" },
++		["plugin.samplecpp"] = { publisherId = "com.solar2d.samples" },
++	},
++}
+diff --git a/platform/emscripten/plugin/samples/app/config.lua b/platform/emscripten/plugin/samples/app/config.lua
+new file mode 100644
+index 0000000..7c6233c
+--- /dev/null
++++ b/platform/emscripten/plugin/samples/app/config.lua
+@@ -0,0 +1 @@
++application = { content = { width = 320, height = 480, scale = "letterbox", fps = 60 } }
+diff --git a/platform/emscripten/plugin/samples/app/main.lua b/platform/emscripten/plugin/samples/app/main.lua
+new file mode 100644
+index 0000000..7ffe524
+--- /dev/null
++++ b/platform/emscripten/plugin/samples/app/main.lua
+@@ -0,0 +1,61 @@
++-- Checks both sample plugins and shows the results.
++-- Every check is printed to the browser's console as well.
++
++local lines, failures = {}, 0
++
++local function check( name, ok, details )
++	if not ok then failures = failures + 1 end
++	local text = ( ok and "OK    " or "FAIL  " ) .. name .. ( details and ( "  " .. tostring( details ) ) or "" )
++	lines[#lines+1] = text
++	print( text )
++end
++
++local ok, samplec = pcall( require, "plugin.samplec" )
++check( "require plugin.samplec", ok, not ok and samplec )
++if ok then
++	check( "number", samplec.add( 2, 40.5 ) == 42.5 )
++	check( "snprintf", samplec.format( "pi", math.pi ) == "pi = 3.142" )
++	local success, message = pcall( samplec.fail, "expected" )
++	check( "Lua error from C", not success and message:find( "samplec: expected", 1, true ) ~= nil, message )
++	local received
++	samplec.call( function( event ) received = event.message end )
++	check( "Lua listener called from C", received == "hello from C" )
++	success, message = pcall( samplec.call, function() error( "thrown in listener" ) end )
++	check( "error in listener doesn't break the plugin", samplec.add( 1, 1 ) == 2 )
++	check( "same table on second require", require( "plugin.samplec" ) == samplec )
++end
++
++local ok, samplecpp = pcall( require, "plugin.samplecpp" )
++check( "require plugin.samplecpp", ok, not ok and samplecpp )
++if ok then
++	check( "global constructors", samplecpp.created( "loaded" ) == 1 )
++	local counter = samplecpp.newCounter()
++	counter:add( "one two two three three three" )
++	local word, count = counter:top()
++	check( "STL, virtual methods, userdata", word == "three" and count == 3, word .. " x" .. count )
++	check( "std::stod", samplecpp.parse( "12.5" ) == 12.5 )
++	local value, message = samplecpp.parse( "abc" )
++	check( "C++ exception caught in plugin", value == nil and type( message ) == "string", message )
++	for i = 1, 2000 do
++		local c = samplecpp.newCounter()
++		c:add( "a b c" )
++	end
++	counter = nil
++	collectgarbage()
++	check( "destructors on garbage collection", samplecpp.created( "counter" ) == 2001 )
++end
++
++local ok, message = pcall( require, "plugin.doesnotexist" )
++check( "missing plugin is reported", not ok and message:find( "luaopen_plugin_doesnotexist", 1, true ) ~= nil )
++
++local result = failures == 0 and "ALL OK" or ( failures .. " FAILED" )
++print( "RESULT: " .. result )
++
++display.setDefault( "background", 0.1, 0.12, 0.16 )
++for i = 1, #lines do
++	local text = display.newText { text = lines[i], x = 12, y = 14 + 18 * i, font = native.systemFont, fontSize = 12, width = display.contentWidth - 24 }
++	text.anchorX, text.anchorY = 0, 0.5
++	if lines[i]:sub( 1, 4 ) == "FAIL" then text:setFillColor( 1, 0.4, 0.4 ) end
++end
++local title = display.newText( result, 12, 14, native.systemFontBold, 16 )
++title.anchorX = 0
+diff --git a/platform/emscripten/plugin/samples/c/plugin_samplec.c b/platform/emscripten/plugin/samples/c/plugin_samplec.c
+new file mode 100644
+index 0000000..ee6b928
+--- /dev/null
++++ b/platform/emscripten/plugin/samples/c/plugin_samplec.c
+@@ -0,0 +1,82 @@
++/*
++	Sample C plugin for HTML5: local samplec = require "plugin.samplec"
++
++	The same source works on the other platforms, only the way it is compiled differs.
++	Build it with: build_plugin plugin.samplec samples/c/plugin_samplec.c
++*/
++
++#include "CoronaLua.h"
++#include "CoronaMacros.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++CORONA_EXPORT int luaopen_plugin_samplec( lua_State *L );
++
++/* samplec.add( a, b ) */
++static int add( lua_State *L )
++{
++	lua_pushnumber( L, luaL_checknumber( L, 1 ) + luaL_checknumber( L, 2 ) );
++	return 1;
++}
++
++/* samplec.format( name, number ) */
++static int format( lua_State *L )
++{
++	char buffer[128];
++	snprintf( buffer, sizeof( buffer ), "%s = %.3f", luaL_checkstring( L, 1 ), luaL_checknumber( L, 2 ) );
++	lua_pushstring( L, buffer );
++	return 1;
++}
++
++/* samplec.fail( message ) raises a Lua error */
++static int fail( lua_State *L )
++{
++	return luaL_error( L, "samplec: %s", luaL_checkstring( L, 1 ) );
++}
++
++/* samplec.call( listener ) calls the listener with an event */
++static int call( lua_State *L )
++{
++	if ( CoronaLuaIsListener( L, 1, "samplec" ) )
++	{
++		CoronaLuaRef listener = CoronaLuaNewRef( L, 1 );
++		CoronaLuaNewEvent( L, "samplec" );
++		lua_pushstring( L, "hello from C" );
++		lua_setfield( L, -2, "message" );
++		CoronaLuaDispatchEvent( L, listener, 0 );
++		CoronaLuaDeleteRef( L, listener );
++	}
++	return 0;
++}
++
++/* samplec.work( n ) returns the same number on every platform */
++static int work( lua_State *L )
++{
++	int i, n = luaL_checkint( L, 1 );
++	double sum = 0;
++	for ( i = 1; i <= n; i++ )
++	{
++		sum += sqrt( (double) i ) / ( 1 + i % 7 );
++	}
++	lua_pushnumber( L, sum );
++	return 1;
++}
++
++CORONA_EXPORT int luaopen_plugin_samplec( lua_State *L )
++{
++	static const luaL_Reg functions[] =
++	{
++		{ "add", add },
++		{ "format", format },
++		{ "fail", fail },
++		{ "call", call },
++		{ "work", work },
++		{ NULL, NULL }
++	};
++
++	lua_newtable( L );
++	luaL_register( L, NULL, functions );
++	return 1;
++}
+diff --git a/platform/emscripten/plugin/samples/cpp/plugin_samplecpp.cpp b/platform/emscripten/plugin/samples/cpp/plugin_samplecpp.cpp
+new file mode 100644
+index 0000000..ee1871e
+--- /dev/null
++++ b/platform/emscripten/plugin/samples/cpp/plugin_samplecpp.cpp
+@@ -0,0 +1,141 @@
++//
++//	Sample C++ plugin for HTML5: local samplecpp = require "plugin.samplecpp"
++//
++//	Build it with: build_plugin plugin.samplecpp samples/cpp/plugin_samplecpp.cpp --exceptions
++//	"--exceptions" is only needed because of try/catch in parse().
++//
++
++#include "CoronaLua.h"
++#include "CoronaMacros.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <new>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++CORONA_EXPORT int luaopen_plugin_samplecpp( lua_State *L );
++
++namespace
++{
++	const char kMetatableName[] = "plugin.samplecpp.counter";
++
++	// Global object: its constructor runs when the plugin is loaded, before main.lua
++	struct Registry
++	{
++		std::map< std::string, int > created;
++		Registry() { created["loaded"] = 1; }
++	} gRegistry;
++
++	struct Counter
++	{
++		virtual ~Counter() {}
++		virtual void Add( const std::string& word ) { fWords[word]++; }
++		std::map< std::string, int > fWords;
++	};
++
++	Counter* ToCounter( lua_State *L )
++	{
++		return *(Counter **) luaL_checkudata( L, 1, kMetatableName );
++	}
++
++	// samplecpp.newCounter()
++	int NewCounter( lua_State *L )
++	{
++		Counter **ud = (Counter **) lua_newuserdata( L, sizeof( Counter * ) );
++		*ud = new Counter;
++		luaL_getmetatable( L, kMetatableName );
++		lua_setmetatable( L, -2 );
++		gRegistry.created["counter"]++;
++		return 1;
++	}
++
++	// counter:add( text )
++	int Add( lua_State *L )
++	{
++		Counter *counter = ToCounter( L );
++		std::istringstream stream( luaL_checkstring( L, 2 ) );
++		std::string word;
++		while ( stream >> word )
++		{
++			counter->Add( word );
++		}
++		return 0;
++	}
++
++	// counter:top() returns the most used word and its count
++	int Top( lua_State *L )
++	{
++		Counter *counter = ToCounter( L );
++		std::vector< std::pair< std::string, int > > words( counter->fWords.begin(), counter->fWords.end() );
++		if ( words.empty() )
++		{
++			return 0;
++		}
++		std::stable_sort( words.begin(), words.end(),
++			[]( const std::pair< std::string, int >& a, const std::pair< std::string, int >& b ) { return a.second > b.second; } );
++		lua_pushstring( L, words[0].first.c_str() );
++		lua_pushinteger( L, words[0].second );
++		return 2;
++	}
++
++	int Gc( lua_State *L )
++	{
++		delete ToCounter( L );
++		return 0;
++	}
++
++	int Created( lua_State *L )
++	{
++		lua_pushinteger( L, gRegistry.created[luaL_checkstring( L, 1 )] );
++		return 1;
++	}
++
++	// samplecpp.parse( text ) returns number, or nil and an error message
++	int Parse( lua_State *L )
++	{
++		std::string text = luaL_checkstring( L, 1 );
++		try
++		{
++			lua_pushnumber( L, std::stod( text ) );
++			return 1;
++		}
++		catch ( const std::exception& e )
++		{
++			lua_pushnil( L );
++			lua_pushfstring( L, "can't parse '%s' (%s)", text.c_str(), e.what() );
++			return 2;
++		}
++	}
++}
++
++CORONA_EXPORT int luaopen_plugin_samplecpp( lua_State *L )
++{
++	static const luaL_Reg kMethods[] =
++	{
++		{ "add", Add },
++		{ "top", Top },
++		{ "__gc", Gc },
++		{ NULL, NULL }
++	};
++	static const luaL_Reg kFunctions[] =
++	{
++		{ "newCounter", NewCounter },
++		{ "created", Created },
++		{ "parse", Parse },
++		{ NULL, NULL }
++	};
++
++	luaL_newmetatable( L, kMetatableName );
++	lua_pushvalue( L, -1 );
++	lua_setfield( L, -2, "__index" );
++	luaL_register( L, NULL, kMethods );
++	lua_pop( L, 1 );
++
++	lua_newtable( L );
++	luaL_register( L, NULL, kFunctions );
++	return 1;
++}
+diff --git a/platform/resources/CoronaBuilderPluginCollector.lua b/platform/resources/CoronaBuilderPluginCollector.lua
+index 5369a8d..be43871 100644
+--- a/platform/resources/CoronaBuilderPluginCollector.lua
++++ b/platform/resources/CoronaBuilderPluginCollector.lua
+@@ -97,7 +97,7 @@ function exec(cmd)
+     if debugBuildProcess < 1 then
+         if isWindows then
+         else
+-            cmd = cmd .. ' &> /dev/null'
++            cmd = cmd .. ' > /dev/null 2>&1'		-- "&>" means "run in background" unless sh is bash
+         end
+     end
+     local ret = (0 == os.execute2(cmd))
+diff --git a/platform/resources/webPackageApp.lua b/platform/resources/webPackageApp.lua
+index 25ac6ee..4604f7f 100755
+--- a/platform/resources/webPackageApp.lua
++++ b/platform/resources/webPackageApp.lua
+@@ -377,6 +377,18 @@ local function pullDir(srcDir, dstDir, dataFiles, folders, out, excludePredicate
+ 	end
+ end
+ 
++-- C/C++ plugin for HTML5 is a WebAssembly side module: its first section is called "dylink" or "dylink.0"
++-- Other .wasm files can come with JavaScript plugins, they are just assets
++local function isCPluginModule(path)
++	local fi = io.open(path, 'rb')
++	if not fi then
++		return false
++	end
++	local header = fi:read(32) or ''
++	fi:close()
++	return header:sub(1, 9) == '\0asm\1\0\0\0\0' and header:find('dylink', 10, true) ~= nil
++end
++
+ function GetFileName(url)
+   return url:match("^.+/(.+)$")
+ end
+@@ -627,12 +639,12 @@ function webPackageApp( options )
+ 		log('Builder used custom template')
+ 	end
+ 
+-	local function copyHtmlTemplateFile(srcFileName, dstFileName, skipIfExists)
++	local function copyHtmlTemplateFile(srcFileName, dstFileName, skipIfExists, srcFolder)
+ 		local destinationFile = pathJoin(webappFolder, dstFileName)
+ 		if skipIfExists and file_exists(dstFileName) then
+ 			log('Using existing ', dstFileName)
+ 		else
+-			local templateFile = pathJoin(templateFolder, 'html', srcFileName)
++			local templateFile = pathJoin(templateFolder, srcFolder or 'html', srcFileName)
+ 			local ret = copyFile(templateFile, destinationFile)
+ 			if not ret then
+ 					return "Failed to copy " .. templateFile .. ' to ' .. destinationFile
+@@ -709,6 +721,26 @@ function webPackageApp( options )
+ 		return 'No files in ' .. appFolder;
+ 	end
+ 
++	-- Apps with C/C++ plugins need another engine, the one which can load them.
++	-- It is bigger, so all the other apps keep using the regular one.
++	local cPlugins = {}
++	for i = 1, #dataFiles do
++		if dataFiles[i].name:find('%.wasm$') and isCPluginModule(appFolder .. dataFiles[i].name) then
++			cPlugins[#cPlugins+1] = dataFiles[i].name:sub(2)
++		end
++	end
++	if #cPlugins > 0 then
++		log('C/C++ plugins: ' .. table.concat(cPlugins, ', '))
++		if not dir_exists(pathJoin(templateFolder, 'html-plugins')) then
++			return 'This web template can not run C/C++ plugins: ' .. table.concat(cPlugins, ', ')
++		end
++		local err = copyHtmlTemplateFile('coronaHtml5App.js', args.applicationName ..".js", false, 'html-plugins')
++			or copyHtmlTemplateFile('coronaHtml5App.wasm', args.applicationName ..".wasm", false, 'html-plugins')
++		if err then
++			return err
++		end
++	end
++
+ 	--log3('DataFiles: size=', #dataFiles, json.prettify(dataFiles))
+ 	--log3('folders: size=', #folders, json.prettify(folders))
+ 

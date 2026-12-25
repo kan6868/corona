@@ -60,7 +60,10 @@ namespace Rtt
 VulkanTexture::VulkanTexture( VulkanContext * context )
 :	fContext( context ),
     fSampler( VK_NULL_HANDLE ),
-    fFormat( VK_FORMAT_UNDEFINED )/*,
+    fAttachmentView( VK_NULL_HANDLE ),
+    fFormat( VK_FORMAT_UNDEFINED ),
+    fWidth( 0U ),
+    fHeight( 0U )/*,
     fToggled( false )*/
 {
 }
@@ -81,7 +84,7 @@ VulkanTexture::Create( CPUResource* resource )
     VkComponentMapping mapping = {};
     VkFormat format = GetVulkanFormat( texture->GetFormat(), mapping );
     
-    VkDeviceSize imageSize = texture->GetSizeInBytes();
+    VkDeviceSize imageSize = GetUploadSize( texture );
     U32 mipLevels = /* static_cast< uint32_t >( std::floor( std::log2( std::max( texture->GetWidth(), texture->GetHeight() ) ) ) ) + */ 1U;
     
 	VulkanBufferData bufferData( fContext->GetDevice(), fContext->GetAllocator() );
@@ -91,7 +94,7 @@ VulkanTexture::Create( CPUResource* resource )
 
     if (texture->IsTarget())
     {
-        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT; // the latter to clear it, cf. Load()
     }
 
     else
@@ -119,6 +122,9 @@ VulkanTexture::Create( CPUResource* resource )
         if (ok)
         {
             ok = Load( texture, format, bufferData, mipLevels );
+
+            fWidth = texture->GetWidth();
+            fHeight = texture->GetHeight();
         }
     }
     
@@ -136,11 +142,7 @@ VulkanTexture::Create( CPUResource* resource )
         samplerInfo.addressModeV = convertWrapToken( texture->GetWrapY() );
         samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 
-        if (fContext->GetFeatures().samplerAnisotropy)
-        {
-            samplerInfo.anisotropyEnable = VK_TRUE;
-            samplerInfo.maxAnisotropy = 16.f;
-        }
+        // TODO: anisotropic filtering, as an option: OpenGL does without, and it changes how scaled images look
 
         samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
         samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
@@ -151,6 +153,9 @@ VulkanTexture::Create( CPUResource* resource )
         if (VK_SUCCESS == vkCreateSampler( fContext->GetDevice(), &samplerInfo, fContext->GetAllocator(), &sampler ))
         {
             fData.fView = CreateImageView( fContext, fData.fImage, format, VK_IMAGE_ASPECT_COLOR_BIT, mipLevels, &mapping );
+
+            // Unlike when sampling, the components of a render target must stay where they are.
+            fAttachmentView = texture->IsTarget() ? CreateImageView( fContext, fData.fImage, format, VK_IMAGE_ASPECT_COLOR_BIT, mipLevels ) : VkImageView( VK_NULL_HANDLE );
 
             fSampler = sampler;
             fFormat = format;
@@ -171,11 +176,26 @@ VulkanTexture::Update( CPUResource* resource )
 
     if (!texture->IsTarget())
     {
+        VkComponentMapping mapping = {};
+
+        if (texture->GetWidth() != fWidth || texture->GetHeight() != fHeight || GetVulkanFormat( texture->GetFormat(), mapping ) != fFormat)
+        {
+            Destroy();
+            Create( resource );
+
+            return;
+        }
+
+        if (!texture->GetData())
+        {
+            return; // nothing new, cf. GLTexture
+        }
+
         VulkanBufferData bufferData( fContext->GetDevice(), fContext->GetAllocator() );
 
-        if (fContext->CreateBuffer( texture->GetSizeInBytes(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, bufferData ))
+        if (fContext->CreateBuffer( GetUploadSize( texture ), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, bufferData ))
         {
-            Load( texture, GetFormat(), bufferData, 1U );
+            Load( texture, GetFormat(), bufferData, 1U, true );
         }
     }
     
@@ -186,10 +206,24 @@ void
 VulkanTexture::Destroy()
 {
     auto ci = fContext->GetCommonInfo();
+    ImageData data = fData;
+    VkSampler sampler = fSampler;
+    VkImageView attachmentView = fAttachmentView;
 
-    vkDestroySampler( ci.device, fSampler, ci.allocator );
+    fContext->Discard( [ci, data, sampler, attachmentView]()
+    {
+        ImageData imageData = data;
 
-    fData.Destroy( ci.device, ci.allocator );
+        vkDestroySampler( ci.device, sampler, ci.allocator );
+        vkDestroyImageView( ci.device, attachmentView, ci.allocator );
+
+        imageData.Destroy( ci.device, ci.allocator );
+    } );
+
+    fData = ImageData();
+    fSampler = VK_NULL_HANDLE;
+    fAttachmentView = VK_NULL_HANDLE;
+    fWidth = fHeight = 0U;
 }
 
 void
@@ -238,21 +272,87 @@ PrepareBarrier( VkImage image, VkImageAspectFlags aspectFlags, uint32_t mipLevel
     return barrier;
 }
 
+// Hardly any device supports textures with three bytes per pixel, so those are sent as RGBA.
+VkDeviceSize
+VulkanTexture::GetUploadSize( const Texture * texture )
+{
+    VkDeviceSize pixels = VkDeviceSize( texture->GetWidth() ) * texture->GetHeight();
+
+    switch (texture->GetFormat())
+    {
+    case Texture::kAlpha:
+    case Texture::kLuminance:
+        return pixels;
+    case Texture::kLuminanceAlpha:
+        return pixels * 2U;
+    default:
+        return pixels * 4U;
+    }
+}
+
 bool
-VulkanTexture::Load( Texture * texture, VkFormat format, const VulkanBufferData & bufferData, U32 mipLevels )
+VulkanTexture::Load( Texture * texture, VkFormat format, const VulkanBufferData & bufferData, U32 mipLevels, bool mightBeInUse )
 {
     const void * data = !texture->IsTarget() ? texture->GetData() : NULL;
 
     if (data)
     {
-        fContext->StageData( bufferData.GetMemory(), data, texture->GetSizeInBytes() );
+        if (Texture::kRGB == texture->GetFormat())
+        {
+            const U8 * src = static_cast< const U8 * >( data );
+            U8 * dst = static_cast< U8 * >( fContext->MapData( bufferData.GetMemory() ) );
+
+            for (size_t i = 0, count = size_t( texture->GetWidth() ) * texture->GetHeight(); dst && i < count; ++i, src += 3, dst += 4)
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 0xFF;
+            }
+
+            vkUnmapMemory( fContext->GetDevice(), bufferData.GetMemory() );
+        }
+
+        else
+        {
+            fContext->StageData( bufferData.GetMemory(), data, GetUploadSize( texture ) );
+        }
+    }
+
+    else if (!texture->IsTarget()) // no data yet: begin blank rather than with whatever was in memory
+    {
+        void * dst = fContext->MapData( bufferData.GetMemory() );
+
+        memset( dst, 0, size_t( GetUploadSize( texture ) ) );
+        vkUnmapMemory( fContext->GetDevice(), bufferData.GetMemory() );
     }
 
     VkImage image = fData.fImage;
-    VkImageLayout newLayout = texture->IsTarget() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    bool ok = TransitionImageLayout( fContext, image, format, VK_IMAGE_LAYOUT_UNDEFINED, newLayout, mipLevels );
 
-    if (ok && !texture->IsTarget())
+    if (texture->IsTarget())
+    {
+        // Start out blank, as OpenGL drivers do. This shows when nothing gets drawn at first, e.g. in snapshots after
+        // the resources were unloaded.
+        VkCommandBuffer commandBuffer = fContext->BeginSingleTimeCommands();
+        VkClearColorValue color = {};
+        VkImageSubresourceRange range = {};
+
+        range.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        range.layerCount = 1U;
+        range.levelCount = mipLevels;
+
+        TransitionImageLayout( fContext, image, format, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mipLevels, commandBuffer );
+        vkCmdClearColorImage( commandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1U, &range );
+        TransitionImageLayout( fContext, image, format, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, mipLevels, commandBuffer );
+
+        fContext->EndSingleTimeCommands( commandBuffer );
+
+        return true;
+    }
+
+    bool ok = TransitionImageLayout( fContext, image, format, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, mipLevels, VK_NULL_HANDLE, mightBeInUse );
+
+    if (ok)
     {
         CopyBufferToImage( bufferData.GetBuffer(), image, texture->GetWidth(), texture->GetHeight() );
 
@@ -290,7 +390,7 @@ HasStencilComponent( VkFormat format )
 }
 
 bool
-VulkanTexture::TransitionImageLayout( VulkanContext * context, VkImage image, VkFormat format, VkImageLayout oldLayout, VkImageLayout newLayout, uint32_t mipLevels, VkCommandBuffer commandBuffer )
+VulkanTexture::TransitionImageLayout( VulkanContext * context, VkImage image, VkFormat format, VkImageLayout oldLayout, VkImageLayout newLayout, uint32_t mipLevels, VkCommandBuffer commandBuffer, bool mightBeInUse )
 {
     VkImageAspectFlags aspectFlags = VK_IMAGE_ASPECT_COLOR_BIT;
 
@@ -323,7 +423,8 @@ VulkanTexture::TransitionImageLayout( VulkanContext * context, VkImage image, Vk
     switch (oldLayout)
     {
     case VK_IMAGE_LAYOUT_UNDEFINED:
-        sourceStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        // n.b. earlier frames could still be reading a texture that gets updated
+        sourceStage = mightBeInUse ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
 
         break;
     case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
@@ -520,19 +621,27 @@ VulkanTexture::GetVulkanFormat( Texture::Format format, VkComponentMapping & map
 
 	switch( format )
 	{
-		case Texture::kAlpha:
-            mapping.g = mapping.b = mapping.a = VK_COMPONENT_SWIZZLE_R;
+		case Texture::kAlpha: // cf. GL_ALPHA
+            vulkanFormat = VK_FORMAT_R8_UNORM;
+            mapping.r = mapping.g = mapping.b = VK_COMPONENT_SWIZZLE_ZERO;
+            mapping.a = VK_COMPONENT_SWIZZLE_R;
 
             break;
-        // ^^ TODO: guess!
-		case Texture::kLuminance:
+		case Texture::kLuminance: // cf. GL_LUMINANCE
             vulkanFormat = VK_FORMAT_R8_UNORM;
-                
+            mapping.r = mapping.g = mapping.b = VK_COMPONENT_SWIZZLE_R;
+            mapping.a = VK_COMPONENT_SWIZZLE_ONE;
+
             break;
-        // ^^ TODO: guess!
-        case Texture::kRGB:
-            vulkanFormat = VK_FORMAT_R8G8B8_UNORM;
-                
+		case Texture::kLuminanceAlpha: // cf. GL_LUMINANCE_ALPHA
+            vulkanFormat = VK_FORMAT_R8G8_UNORM;
+            mapping.r = mapping.g = mapping.b = VK_COMPONENT_SWIZZLE_R;
+            mapping.a = VK_COMPONENT_SWIZZLE_G;
+
+            break;
+        case Texture::kRGB: // sent as RGBA, cf. GetUploadSize()
+            mapping.a = VK_COMPONENT_SWIZZLE_ONE;
+
             break;
         case Texture::kRGBA:
             break;
