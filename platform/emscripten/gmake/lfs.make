@@ -3,6 +3,10 @@ ifndef config
   config=Debug
 endif
 
+ifndef OBJROOT
+  OBJROOT=obj
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -20,9 +24,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = obj/Debug/lfs
+  OBJDIR     = $(OBJROOT)/Debug/lfs
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = obj/Debug
+  TARGETDIR  = $(OBJROOT)/Debug
   TARGET     = $(TARGETDIR)/liblfs.a
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
   INCLUDES  += -I../../../external/luafilesystem/src -I../../../external/lua-5.1.3/src
@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = obj/Release/lfs
+  OBJDIR     = $(OBJROOT)/Release/lfs
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = obj/Release
+  TARGETDIR  = $(OBJROOT)/Release
   TARGET     = $(TARGETDIR)/liblfs.a
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/luafilesystem/src -I../../../external/lua-5.1.3/src

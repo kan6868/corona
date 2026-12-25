@@ -3,6 +3,10 @@ ifndef config
   config=Debug
 endif
 
+ifndef OBJROOT
+  OBJROOT=obj
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -20,9 +24,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = obj/Debug/rtt
+  OBJDIR     = $(OBJROOT)/Debug/rtt
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = obj/Debug
+  TARGETDIR  = $(OBJROOT)/Debug
   TARGET     = $(TARGETDIR)/librtt.a
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
   INCLUDES  += -I../ -I../../../librtt -I../../../librtt/Corona -I../../../external/b2Separator-cpp -I../../../external/Box2D -I../../../external/fft -I../../../external/lua-5.1.3/src -I../../../external/luasocket/src -I../../../external/smoothpolygon -I../system/include
@@ -44,9 +48,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = obj/Release/rtt
+  OBJDIR     = $(OBJROOT)/Release/rtt
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = obj/Release
+  TARGETDIR  = $(OBJROOT)/Release
   TARGET     = $(TARGETDIR)/librtt.a
   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
   INCLUDES  += -I../ -I../../../librtt -I../../../librtt/Corona -I../../../external/b2Separator-cpp -I../../../external/Box2D -I../../../external/fft -I../../../external/lua-5.1.3/src -I../../../external/luasocket/src -I../../../external/smoothpolygon -I../system/include

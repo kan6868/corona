@@ -1,0 +1,7 @@
+# Run by shells, make and python on every OS, including WSL on a Windows checkout
+*.sh eol=lf
+*.make eol=lf
+*.py eol=lf
+Makefile eol=lf
+plugin/*.txt eol=lf
+*.bat eol=crlf

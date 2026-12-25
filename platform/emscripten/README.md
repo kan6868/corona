@@ -18,6 +18,14 @@ cd gmake
 ```
 See script for details
 
+Works on macOS and Linux. Outside of macOS a C compiler for the host is needed too.
+- `-nc` keeps object files from the previous build
+- `-np` skips the engine for apps with C/C++ plugins, for a faster build
+- `-d` makes debug build
+
+## C/C++ plugins
+See [plugin/README.md](plugin/README.md)
+
 ## Troubleshooting
 
 - most issues can be fixed with adding/removing files in `rtt.gmake`
