@@ -835,6 +835,11 @@
     <ProjectGuid>{E72E2B71-DE9D-4EB2-BF3F-36678B7096AE}</ProjectGuid>
     <Keyword>Win32Proj</Keyword>
     <RootNamespace>CoronaRttLibraryWin32</RootNamespace>
+    <!-- Link-time code generation for the engine. Off by default. To enable it, set environment variable Solar2DLto=true
+         or run msbuild with /p:Solar2DLto=true. All the other release libraries are already compiled this way. -->
+    <Solar2DLto Condition="'$(Solar2DLto)' != 'true'">false</Solar2DLto>
+    <!-- Linking the whole engine at once can run out of memory in the 32 bit linker -->
+    <PreferredToolArchitecture Condition="'$(Solar2DLto)' == 'true'">x64</PreferredToolArchitecture>
     <WindowsTargetPlatformVersion>10.0.19041.0</WindowsTargetPlatformVersion>
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
@@ -995,7 +1000,7 @@ if NOT EXIST %LIBRARY% (
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
       <MultiProcessorCompilation>true</MultiProcessorCompilation>
-      <WholeProgramOptimization>false</WholeProgramOptimization>
+      <WholeProgramOptimization>$(Solar2DLto)</WholeProgramOptimization>
       <AdditionalIncludeDirectories>..\..\..\external\vulkan\Include;..\..\..\external\b2Separator-cpp;..\..\..\external\fft;..\..\..\external\LuaHashMap;..\..\..\external\smoothpolygon;..\..\..\plugins\shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;WIN32;_WINDOWS;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
@@ -1045,7 +1050,7 @@ if NOT EXIST %LIBRARY% (
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <WholeProgramOptimization>false</WholeProgramOptimization>
+      <WholeProgramOptimization>$(Solar2DLto)</WholeProgramOptimization>
       <AdditionalIncludeDirectories>..\..\..\external\vulkan\Include;..\..\..\external\b2Separator-cpp;..\..\..\external\fft;..\..\..\external\LuaHashMap;..\..\..\external\smoothpolygon;..\..\..\plugins\shared;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
       <PreprocessorDefinitions>VK_USE_PLATFORM_WIN32_KHR;WIN32;_WINDOWS;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>

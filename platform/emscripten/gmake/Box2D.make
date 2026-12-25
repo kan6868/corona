@@ -7,6 +7,10 @@ ifndef OBJROOT
   OBJROOT=obj
 endif
 
+ifndef OPTIMIZE
+  OPTIMIZE=-O2
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -55,7 +59,7 @@ ifeq ($(config),Release)
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/Box2D
   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
+  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x

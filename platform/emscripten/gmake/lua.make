@@ -7,6 +7,16 @@ ifndef OBJROOT
   OBJROOT=obj
 endif
 
+# Lua alone gains from link-time optimization. For the rest of the engine it only makes the download bigger.
+# SOLAR2D_LTO=0 disables it.
+ifndef OPTIMIZE
+  ifeq ($(SOLAR2D_LTO),0)
+    OPTIMIZE=-O2
+  else
+    OPTIMIZE=-O2 -flto
+  endif
+endif
+
 ifndef verbose
   SILENT = @
 endif
@@ -55,7 +65,7 @@ ifeq ($(config),Release)
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/lua-5.1.3/src
   ALL_CPPFLAGS  += $(CPPFLAGS) -MMD -MP $(DEFINES) $(INCLUDES)
-  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) -O2
+  ALL_CFLAGS    += $(CFLAGS) $(ALL_CPPFLAGS) $(ARCH) $(OPTIMIZE)
   ALL_CXXFLAGS  += $(CXXFLAGS) $(ALL_CFLAGS) -fno-exceptions -fno-rtti
   ALL_RESFLAGS  += $(RESFLAGS) $(DEFINES) $(INCLUDES)
   ALL_LDFLAGS   += $(LDFLAGS) -Wl,-x

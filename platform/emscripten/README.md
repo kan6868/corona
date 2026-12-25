@@ -23,6 +23,10 @@ Works on macOS and Linux. Outside of macOS a C compiler for the host is needed t
 - `-np` skips the engine for apps with C/C++ plugins, for a faster build
 - `-d` makes debug build
 
+Lua is built with link-time optimization, the rest of the engine with `-O2`. LTO for the whole engine makes the download
+about 6% bigger and doesn't make it faster. `SOLAR2D_LTO=0 ./build_template.sh` disables it for Lua too.
+Optimization level is set with `make OPTIMIZE=-O3`.
+
 ## C/C++ plugins
 See [plugin/README.md](plugin/README.md)
 

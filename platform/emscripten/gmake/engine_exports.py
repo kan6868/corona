@@ -28,10 +28,10 @@ def write_exports(libs_dir, output):
         for line in f:
             names.update(line.split('#')[0].split())
 
-    # Everything public in Lua and Corona C API
+    # Everything public in Lua and Corona C API. Addresses are dashes in a library built with -flto.
     libs = [os.path.join(libs_dir, name) for name in ('liblua.a', 'librtt.a')]
     text = subprocess.check_output([shutil.which('emnm'), '--defined-only'] + libs, stderr=subprocess.DEVNULL).decode()
-    api = set(re.findall(r'^[0-9a-f]+ T ((?:lua_|luaL_|Corona)\w+)$', text, re.MULTILINE))
+    api = set(re.findall(r'^[0-9a-f-]+ T ((?:lua_|luaL_|Corona)\w+)$', text, re.MULTILINE))
     if 'lua_pushstring' not in api or 'CoronaLuaNewRef' not in api:
         sys.exit('ERROR: failed to read Lua and Corona API from ' + libs_dir)
     names.update(api)

@@ -94,7 +94,7 @@ namespace Rtt
         const char **   fOriginalKeys;
         char **         fKeys;
 
-		IndexArray<unsigned short>	fIndices;
+		IndexArray<unsigned short>	&fIndices; // never deleted, see ~StringHash()
 
 #ifdef Rtt_DEBUG
 		unsigned int	fTryCount;

@@ -337,7 +337,7 @@ namespace Rtt
 	StringHash::StringHash( Rtt_Allocator & allocator, const char ** keys, unsigned int keyCount,
 		unsigned int lastKeyCount, unsigned int tableStart, unsigned int hashCharCount,
 	    const char * file, unsigned int line
-		) : fIndices( allocator )
+		) : fIndices( * Rtt_NEW( & allocator, IndexArray<unsigned short>( allocator ) ) )
 	{
 		fKeyCount = keyCount;
         fOriginalKeys = keys;
@@ -400,17 +400,9 @@ namespace Rtt
 
     StringHash::~StringHash()
     {
-        if ( fKeys != NULL )
-        {
-            for (unsigned int i = 0; i < fKeyCount; i++)
-            {
-                free( fKeys[i] );
-            }
-            free( fKeys );
-            
-            fKeys = NULL;
-            fKeyCount = 0;
-        }
+        // All instances are function-level statics, so this only runs when the process exits.
+        // Statics are destroyed in an order we don't control, and finalizers called from the
+        // runtime's destructor can still look up properties. So the tables stay allocated.
     }
 
 	int 

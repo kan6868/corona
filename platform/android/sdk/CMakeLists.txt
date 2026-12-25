@@ -13,6 +13,15 @@ include(AndroidNdkModules)
 android_ndk_import_module_cpufeatures()
 include(CMakeGenLua.cmake)
 
+# Link-time optimization of the engine and Lua. Off by default. Enable it with "gradlew -Psolar2dLto=true ..."
+option(SOLAR2D_LTO "Build with link-time optimization" OFF)
+function(solar2d_enable_lto target)
+	if(SOLAR2D_LTO AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+		target_compile_options(${target} PRIVATE -flto=thin)
+		target_link_options(${target} PRIVATE -flto=thin -O2 -fuse-ld=lld -Wl,--gc-sections)
+	endif()
+endfunction()
+
 add_subdirectory("../ndk" ${CMAKE_CURRENT_BINARY_DIR}/libcorona_build/)
 
 SET(ALSOFT_UTILS OFF CACHE BOOL "")

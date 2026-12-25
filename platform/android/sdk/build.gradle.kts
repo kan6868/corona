@@ -12,6 +12,14 @@ android {
     defaultConfig {
         minSdk = 15
         version = 1
+        // Link-time optimization of the native libraries: gradlew -Psolar2dLto=true ...
+        if (project.findProperty("solar2dLto") == "true") {
+            externalNativeBuild {
+                cmake {
+                    arguments.add("-DSOLAR2D_LTO=ON")
+                }
+            }
+        }
     }
     sourceSets["main"].manifest.srcFile(file("AndroidManifest-New.xml"))
     sourceSets["main"].java.srcDirs(file("src"), file("../../../external/JNLua/src/main"), file("../../../plugins/network/android/src"))

@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.13)
 
+# Note: -O3 is not what the release library is built with. Gradle uses CMAKE_BUILD_TYPE=RelWithDebInfo,
+# and its "-O2 -g" comes later in the command line.
 set(COMMON_COMPILER_FLAGS "-Wno-deprecated -O3 -fstrict-aliasing -fvisibility=hidden -ffunction-sections -fdata-sections")
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_COMPILER_FLAGS} -std=c++14")
@@ -736,5 +738,8 @@ if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64
 	target_link_options(corona PRIVATE "-Wl,-z,max-page-size=16384")
 	# NDK version <= 22
 	target_link_options(corona PRIVATE "-Wl,-z,common-page-size=16384")
+endif()
+if(COMMAND solar2d_enable_lto)
+	solar2d_enable_lto(corona)
 endif()
 target_link_libraries ( corona lua jnlua5.1 mpg123 OpenAL almixer cpufeatures GLESv2 EGL jnigraphics dl log z OpenSLES )

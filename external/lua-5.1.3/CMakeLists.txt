@@ -50,4 +50,7 @@ if(ANDROID AND (ANDROID_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "x86_64
 	# NDK version <= 22
 	target_link_options(lua PRIVATE "-Wl,-z,common-page-size=16384")
 endif()
+if(COMMAND solar2d_enable_lto)
+	solar2d_enable_lto(lua)
+endif()
 target_link_libraries ( lua log dl )

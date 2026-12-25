@@ -18,3 +18,11 @@ You must install the following before building Corona Labs' Win32 software.
   - Outputs to:
 
         .\platform\windows\bin\Corona
+
+## Link-time code generation
+
+The engine library can be built with link-time code generation. It is off by default. To enable it, set environment
+variable `Solar2DLto=true` before starting Visual Studio or MSBuild, then rebuild.
+
+`Build.Lto.Comparison.bat` builds the engine DLL for apps both ways and puts them into `LtoComparison\off` and
+`LtoComparison\on`.

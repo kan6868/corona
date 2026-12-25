@@ -1190,8 +1190,6 @@ luaL_register
 luaL_typerror
 luaL_unref
 luaL_where
-luaU_undump
-luaY_parser
 lua_atpanic
 lua_call
 lua_checkstack
@@ -1276,16 +1274,8 @@ lua_type
 lua_typename
 lua_xmove
 lua_yield
-luaopen_base
 luaopen_coronabaselib
-luaopen_debug
-luaopen_io
 luaopen_lpeg
-luaopen_math
-luaopen_os
-luaopen_package
-luaopen_string
-luaopen_table
 main
 malloc
 mblen

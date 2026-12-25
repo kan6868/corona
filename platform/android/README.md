@@ -29,3 +29,11 @@ To run a gradle task in Android Studio, do the following:
 ![Android Studio Screenshot](https://i.imgur.com/ysKdRi9.png)
 
 Alternatively, you can double tab the Ctrl key on keyboard to show the "Run Anything" window, then type `gradle`, followed by space and desired gradle target to achieve same result as in step &#35;3.
+
+## Link-time optimization
+
+Native libraries can be built with ThinLTO. It is off by default:
+
+```bash
+./gradlew -Psolar2dLto=true ...
+```
