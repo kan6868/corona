@@ -3,10 +3,6 @@ ifndef config
   config=debug
 endif
 
-ifndef OBJROOT
-  OBJROOT=obj
-endif
-
 ifndef verbose
   SILENT = @
 endif
@@ -24,9 +20,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = $(OBJROOT)/Debug/ratatouille
+  OBJDIR     = obj/Debug/ratatouille
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = $(OBJROOT)/Debug
+  TARGETDIR  = obj/Debug
   TARGET     = $(TARGETDIR)/libratatouille.a
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
   INCLUDES  += -I../../../librtt -I../../../librtt/Core -I../../../external/lua-5.1.3/src -I.. -I../../../external/libpng1243b01 -I../../../external/zlib123 -I../../../external/libjpeg -I../../shared
@@ -48,9 +44,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = $(OBJROOT)/Release/ratatouille
+  OBJDIR     = obj/Release/ratatouille
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = $(OBJROOT)/Release
+  TARGETDIR  = obj/Release
   TARGET     = $(TARGETDIR)/libratatouille.a
   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
   INCLUDES  += -I../../../librtt -I../../../librtt/Core -I../../../external/lua-5.1.3/src -I.. -I../../../external/libpng1243b01 -I../../../external/zlib123 -I../../../external/libjpeg -I../../shared

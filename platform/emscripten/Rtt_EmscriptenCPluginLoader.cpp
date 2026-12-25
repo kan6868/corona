@@ -14,20 +14,6 @@
 #if defined(EMSCRIPTEN)
 
 #include "emscripten/emscripten.h"
-#include <stdlib.h>
-
-extern "C"
-{
-	// Implemented in Rtt_EmscriptenCPluginLoader.js
-	extern int jsCPluginPreload(void (*onReady)());
-	extern int jsCPluginFind(const char* symbol);
-	extern char* jsCPluginGetError(const char* name);
-}
-
-bool Rtt::EmscriptenCPluginLoader::Preload(void (*onReady)())
-{
-	return jsCPluginPreload(onReady) != 0;
-}
 
 int Rtt::EmscriptenCPluginLoader::LualoadCInvoker(lua_State *L)
 {
@@ -56,31 +42,11 @@ int Rtt::EmscriptenCPluginLoader::Loader(lua_State *L)
 		lua_pushcfunction(L, &EmscriptenCPluginLoader::LualoadCInvoker);
 		return 1;
 	}
-
-	// Not linked into the engine. Look into the side modules packaged with the app.
-	const char* symbol = lua_pushfstring(L, "luaopen_%s", packageName);
-	lua_CFunction open = (lua_CFunction) jsCPluginFind(symbol);
-	if(open)
-	{
-		lua_pushcfunction(L, open);
-		return 1;
-	}
-
-	char* error = jsCPluginGetError(packageName);
-	if(error)
-	{
-		lua_pushfstring(L, "\n\tfailed to load C plugin %s", error);
-		free(error);
-	}
-	else
-	{
-		lua_pushfstring(L, "\n\tno C plugin with '%s'", symbol);
-	}
+	lua_pushnil(L);
 	return 1;
 }
 
 #else
-bool Rtt::EmscriptenCPluginLoader::Preload(void (*onReady)()) { return false; }
 int Rtt::EmscriptenCPluginLoader::Loader(lua_State *L) { return 0; }
 int Rtt::EmscriptenCPluginLoader::LualoadCInvoker(lua_State *L) { return 0; }
 #endif

@@ -97,7 +97,7 @@ function exec(cmd)
     if debugBuildProcess < 1 then
         if isWindows then
         else
-            cmd = cmd .. ' > /dev/null 2>&1'		-- "&>" means "run in background" unless sh is bash
+            cmd = cmd .. ' &> /dev/null'
         end
     end
     local ret = (0 == os.execute2(cmd))

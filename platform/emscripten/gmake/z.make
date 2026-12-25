@@ -3,10 +3,6 @@ ifndef config
   config=Debug
 endif
 
-ifndef OBJROOT
-  OBJROOT=obj
-endif
-
 ifndef verbose
   SILENT = @
 endif
@@ -24,9 +20,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = $(OBJROOT)/Debug/z
+  OBJDIR     = obj/Debug/z
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = $(OBJROOT)/Debug
+  TARGETDIR  = obj/Debug
   TARGET     = $(TARGETDIR)/libz.a
 #  DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
   INCLUDES  += -I../../../external/zlib123
@@ -48,9 +44,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = $(OBJROOT)/Release/z
+  OBJDIR     = obj/Release/z
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = $(OBJROOT)/Release
+  TARGETDIR  = obj/Release
   TARGET     = $(TARGETDIR)/libz.a
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/zlib123

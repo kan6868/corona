@@ -1,7 +1,4 @@
-#!/bin/bash
-
-# print "\t" as tab, the same way /bin/sh does on macOS
-shopt -s xpg_echo
+#!/bin/sh
 
 path=$(dirname "$0")
 CORONA_PROJECT_DIR=$1
@@ -17,8 +14,6 @@ BIN_DIR=$path/../../../bin/mac
 usage() {
 	echo ""
 	echo "USAGE: $0 CORONA_PROJECT_DIR [OUTPUT_HTML [CONFIG]]"
-	echo ""
-	echo "Set SOLAR2D_PLUGIN_ENGINE=1 to build the engine that can load C/C++ plugins (see ../plugin/README.md)"
 	exit 255
 }
 
@@ -72,20 +67,6 @@ then
 fi
 echo "\t Configuration = '$CONFIG'"
 
-# The engine able to load C/C++ plugins at run time has to be compiled as position independent code,
-# so its object files are kept separately.
-OBJROOT=obj
-MAKE_CFLAGS=
-if [ -n "$SOLAR2D_PLUGIN_ENGINE" ]
-then
-	OBJROOT=obj/plugins
-	MAKE_CFLAGS=-fPIC
-	echo "\t Engine = with C/C++ plugins support"
-fi
-LIB_DIR=$OBJROOT/$CONFIG
-
-JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
-
 CC_FLAGS=-g
 LUA2C_CONFIGURATION="DEBUG"
 if [ "$CONFIG" = "Release" ]
@@ -118,70 +99,34 @@ pushd $path > /dev/null
 	echo " "
 	echo "Building Corona libraries:"
 
-	echo '\t' make -j$JOBS AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" OBJROOT="$OBJROOT" CFLAGS="$MAKE_CFLAGS" CXXFLAGS="-s USE_SDL=2"
-	make -j$JOBS AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" OBJROOT="$OBJROOT" CFLAGS="$MAKE_CFLAGS" CXXFLAGS="-s USE_SDL=2 -I\"$path/hack_includes\""
+	echo '\t' make AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" CXXFLAGS="-s USE_SDL=2"
+	make AR=emar CC=emcc CXX=em++ verbose=1 config="$CONFIG" CXXFLAGS="-s USE_SDL=2 -I\"$path/hack_includes\""
 	checkError
 
 	echo " "
 	echo "Copying project files:"
-	if [ "$(uname -s)" != "Darwin" ]
+	BIN_DIR=$path/../../../bin/mac
+	echo '\t' "$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" "$BIN_DIR"
+	"$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" --preserve "$BIN_DIR"
+	checkError
+
+	if [[ -n $(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu") ]]
 	then
-		"${EMSDK_PYTHON:-python3}" copy_resources.py "$CONFIG" "$CORONA_PROJECT_DIR" "$TMP_DIR" obj/host/luac
+		echo " "
+		echo "Generate resource.car:"
+		find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" | "$path"/../../../bin/mac/car -f - "$TMP_DIR/resource.car"
+		checkError
+		find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" -print0 | xargs -0 rm -f 
 		checkError
 	else
-		BIN_DIR=$path/../../../bin/mac
-		echo '\t' "$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" "$BIN_DIR"
-		"$BIN_DIR/CopyResources.sh" $CONFIG "$CORONA_PROJECT_DIR" "$TMP_DIR" --preserve "$BIN_DIR"
-		checkError
-
-		if [[ -n $(find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu") ]]
-		then
-			echo " "
-			echo "Generate resource.car:"
-			find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" | "$path"/../../../bin/mac/car -f - "$TMP_DIR/resource.car"
-			checkError
-			find "$TMP_DIR" -mindepth 1 -maxdepth 1 -iname "*.lu" -print0 | xargs -0 rm -f 
-			checkError
-		else
-			echo "Skipping .car"
-		fi
+		echo "Skipping .car"
 	fi
 
 	echo " "
 	echo "Building HTML:"
-	LINK_FLAGS=(
-		"$LIB_DIR"/libratatouille.a "$LIB_DIR"/librtt.a "$LIB_DIR"/libBox2D.a "$LIB_DIR"/liblua.a "$LIB_DIR"/libpng.a
-		"$LIB_DIR"/libjpeg.a "$LIB_DIR"/libz.a "$LIB_DIR"/liblfs.a "$LIB_DIR"/liblpeg.a "$LIB_DIR"/libRenderer.a
-		$CC_FLAGS
-		-s "EXTRA_EXPORTED_RUNTIME_METHODS=['ccall','cwrap']"
-		-O3
-		-s USE_SDL=2
-		-s ALLOW_MEMORY_GROWTH=1
-		-s INITIAL_MEMORY=128MB
-		--js-library ../Rtt_PlatformWebAudioPlayer.js
-		--js-library ../Rtt_EmscriptenPlatform.js
-		--js-library ../Rtt_EmscriptenVideo.js
-		--js-library ../Rtt_EmscriptenCPluginLoader.js
-		-lidbfs.js
-		--preload-file "$TMP_DIR"@/
-	)
-	if [ -n "$SOLAR2D_PLUGIN_ENGINE" ]
-	then
-		"${EMSDK_PYTHON:-python3}" engine_exports.py exports "$LIB_DIR" "$OBJROOT/exports.json"
-		checkError
-		# MAIN_MODULE=2: only keep what the engine uses itself and what is listed for plugins.
-		# Exception catching is only for plugins, the engine is compiled with -fno-exceptions.
-		LINK_FLAGS+=(-s MAIN_MODULE=2 -s DISABLE_EXCEPTION_CATCHING=0 -s "EXPORTED_FUNCTIONS=@$path/$OBJROOT/exports.json")
-	fi
-	echo '\t' emcc "${LINK_FLAGS[@]}" -o "$OUTPUT_HTML"
-	emcc "${LINK_FLAGS[@]}" -o "$OUTPUT_HTML"
+	echo '\t' emcc obj/"$CONFIG"/libratatouille.a obj/"$CONFIG"/librtt.a $CC_FLAGS obj/"$CONFIG"/libBox2D.a $CC_FLAGS obj/"$CONFIG"/liblua.a $CC_FLAGS obj/"$CONFIG"/libpng.a $CC_FLAGS obj/"$CONFIG"/libjpeg.a $CC_FLAGS obj/"$CONFIG"/libz.a $CC_FLAGS obj/"$CONFIG"/liblfs.a $CC_FLAGS obj/"$CONFIG"/liblpeg.a $CC_FLAGS obj/"$CONFIG"/libRenderer.a -s EXTRA_EXPORTED_RUNTIME_METHODS='["ccall", "cwrap"]' -O3 -s USE_SDL=2 -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=128MB --js-library ../Rtt_PlatformWebAudioPlayer.js --js-library ../Rtt_EmscriptenPlatform.js --js-library ../Rtt_EmscriptenVideo.js --preload-file "$TMP_DIR"@/ -o "$OUTPUT_HTML"
+	emcc obj/"$CONFIG"/libratatouille.a obj/"$CONFIG"/librtt.a $CC_FLAGS obj/"$CONFIG"/libBox2D.a $CC_FLAGS obj/"$CONFIG"/liblua.a $CC_FLAGS obj/"$CONFIG"/libpng.a $CC_FLAGS obj/"$CONFIG"/libjpeg.a $CC_FLAGS obj/"$CONFIG"/libz.a $CC_FLAGS obj/"$CONFIG"/liblfs.a $CC_FLAGS obj/"$CONFIG"/liblpeg.a $CC_FLAGS obj/"$CONFIG"/libRenderer.a -s EXTRA_EXPORTED_RUNTIME_METHODS='["ccall", "cwrap"]' -O3 -s USE_SDL=2 -s ALLOW_MEMORY_GROWTH=1 -s INITIAL_MEMORY=128MB --js-library ../Rtt_PlatformWebAudioPlayer.js --js-library ../Rtt_EmscriptenPlatform.js --js-library ../Rtt_EmscriptenVideo.js -lidbfs.js --preload-file "$TMP_DIR"@/ -o "$OUTPUT_HTML"
 	checkError
-
-	if [ -n "$SOLAR2D_PLUGIN_ENGINE" ] && [ "$CONFIG" = "Release" ]
-	then
-		"${EMSDK_PYTHON:-python3}" engine_exports.py symbols "${OUTPUT_HTML%.html}.js" "${OUTPUT_HTML%.html}.wasm" ../plugin/engine-symbols.txt
-		checkError
-	fi
 
 
 	echo "SUCCESS! Run with command:"
@@ -194,5 +139,5 @@ pushd $path > /dev/null
 	# popd > /dev/null
 	# echo '\t' "\"$EMSCRIPTEN_ROOT/emrun\" \"$FULL_OUTPUT_PATH\""
 
-popd > /dev/null
+popd $path > /dev/null
 

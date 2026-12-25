@@ -377,18 +377,6 @@ local function pullDir(srcDir, dstDir, dataFiles, folders, out, excludePredicate
 	end
 end
 
--- C/C++ plugin for HTML5 is a WebAssembly side module: its first section is called "dylink" or "dylink.0"
--- Other .wasm files can come with JavaScript plugins, they are just assets
-local function isCPluginModule(path)
-	local fi = io.open(path, 'rb')
-	if not fi then
-		return false
-	end
-	local header = fi:read(32) or ''
-	fi:close()
-	return header:sub(1, 9) == '\0asm\1\0\0\0\0' and header:find('dylink', 10, true) ~= nil
-end
-
 function GetFileName(url)
   return url:match("^.+/(.+)$")
 end
@@ -639,12 +627,12 @@ function webPackageApp( options )
 		log('Builder used custom template')
 	end
 
-	local function copyHtmlTemplateFile(srcFileName, dstFileName, skipIfExists, srcFolder)
+	local function copyHtmlTemplateFile(srcFileName, dstFileName, skipIfExists)
 		local destinationFile = pathJoin(webappFolder, dstFileName)
 		if skipIfExists and file_exists(dstFileName) then
 			log('Using existing ', dstFileName)
 		else
-			local templateFile = pathJoin(templateFolder, srcFolder or 'html', srcFileName)
+			local templateFile = pathJoin(templateFolder, 'html', srcFileName)
 			local ret = copyFile(templateFile, destinationFile)
 			if not ret then
 					return "Failed to copy " .. templateFile .. ' to ' .. destinationFile
@@ -719,26 +707,6 @@ function webPackageApp( options )
 
 	if #dataFiles == 0 then
 		return 'No files in ' .. appFolder;
-	end
-
-	-- Apps with C/C++ plugins need another engine, the one which can load them.
-	-- It is bigger, so all the other apps keep using the regular one.
-	local cPlugins = {}
-	for i = 1, #dataFiles do
-		if dataFiles[i].name:find('%.wasm$') and isCPluginModule(appFolder .. dataFiles[i].name) then
-			cPlugins[#cPlugins+1] = dataFiles[i].name:sub(2)
-		end
-	end
-	if #cPlugins > 0 then
-		log('C/C++ plugins: ' .. table.concat(cPlugins, ', '))
-		if not dir_exists(pathJoin(templateFolder, 'html-plugins')) then
-			return 'This web template can not run C/C++ plugins: ' .. table.concat(cPlugins, ', ')
-		end
-		local err = copyHtmlTemplateFile('coronaHtml5App.js', args.applicationName ..".js", false, 'html-plugins')
-			or copyHtmlTemplateFile('coronaHtml5App.wasm', args.applicationName ..".wasm", false, 'html-plugins')
-		if err then
-			return err
-		end
 	end
 
 	--log3('DataFiles: size=', #dataFiles, json.prettify(dataFiles))

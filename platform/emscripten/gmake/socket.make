@@ -3,10 +3,6 @@ ifndef config
   config=Debug
 endif
 
-ifndef OBJROOT
-  OBJROOT=obj
-endif
-
 ifndef verbose
   SILENT = @
 endif
@@ -24,9 +20,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = $(OBJROOT)/Debug/socket
+  OBJDIR     = obj/Debug/socket
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = $(OBJROOT)/Debug
+  TARGETDIR  = obj/Debug
   TARGET     = $(TARGETDIR)/libsocket.a
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK
   INCLUDES  += -I../../../external/luasocket/src -I../../../external/lua-5.1.3/src -I../../../librtt/Corona
@@ -48,9 +44,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = $(OBJROOT)/Release/socket
+  OBJDIR     = obj/Release/socket
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = $(OBJROOT)/Release
+  TARGETDIR  = obj/Release
   TARGET     = $(TARGETDIR)/libsocket.a
   DEFINES   += -DNDEBUG
   INCLUDES  += -I../../../external/luasocket/src -I../../../external/lua-5.1.3/src -I../../../librtt/Corona

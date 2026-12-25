@@ -3,21 +3,6 @@ UPPER_CONFIG = $(shell echo $(config) | tr '[:lower:]' '[:upper:]')
 
 ROOT = ../..
 
-# lua/luac used while building must run on this machine. macOS uses the binaries in the repository,
-# every other OS builds its own copy with the native C compiler (set HOSTCC to change it).
-HOSTCC ?= cc
-ifeq ($(shell uname -s),Darwin)
-  HOST_LUA_DIR = ../../../bin/mac
-  HOST_LUA =
-  LUA_TO_NATIVE = ../../android/ndk/lua_to_native.sh
-else
-  HOST_LUA_DIR = obj/host
-  HOST_LUA = $(HOST_LUA_DIR)/lua $(HOST_LUA_DIR)/luac
-  LUA_TO_NATIVE = SOLAR2D_HOST_LUA_DIR="$(CURDIR)/$(HOST_LUA_DIR)" ../../android/ndk/lua_to_native.sh
-endif
-HOST_LUA_SRC = $(ROOT)/../external/lua-5.1.3/src
-HOST_LUA_LIB = $(filter-out %/lua.c %/luac.c %/print.c %/noparser.c %/luaconf.c, $(wildcard $(HOST_LUA_SRC)/*.c))
-
 SRCS =	../shell.lua \
 		$(ROOT)/resources/init.lua \
 		$(ROOT)/../external/lpeg/re.lua \
@@ -160,23 +145,15 @@ SRCS =	../shell.lua \
 CPPS = $(patsubst %.lua, ../lua/%.cpp, $(notdir $(SRCS)))
 
 define ruletemp
-$(patsubst %.lua, ../lua/%.cpp, $(notdir $(1))): $(1) | $(HOST_LUA)
+$(patsubst %.lua, ../lua/%.cpp, $(notdir $(1))): $(1)
 	@mkdir -p ../lua
-	@BUILD_CONFIG=$(UPPER_CONFIG) $(LUA_TO_NATIVE) $$< ../lua/ # $$@
+	@BUILD_CONFIG=$(UPPER_CONFIG) ../../android/ndk/lua_to_native.sh $$< ../lua/ # $$@
 endef
 
 $(foreach src, $(SRCS), $(eval $(call ruletemp, $(src))) )
 
 
 .PHONY: all
-
-obj/host/lua: $(HOST_LUA_LIB) $(HOST_LUA_SRC)/lua.c
-	@mkdir -p obj/host
-	@$(HOSTCC) -O2 -DLUA_USE_POSIX -I$(HOST_LUA_SRC) -o $@ $^ -lm
-
-obj/host/luac: $(HOST_LUA_LIB) $(HOST_LUA_SRC)/luac.c $(HOST_LUA_SRC)/print.c
-	@mkdir -p obj/host
-	@$(HOSTCC) -O2 -DLUA_USE_POSIX -I$(HOST_LUA_SRC) -o $@ $^ -lm
 
 ../lua/CoronaLibrary-lua.cpp: ../lua/CoronaLibrary.cpp
 	cp $< $@
@@ -187,9 +164,9 @@ obj/host/luac: $(HOST_LUA_LIB) $(HOST_LUA_SRC)/luac.c $(HOST_LUA_SRC)/print.c
 SOCKET_FILES = ftp headers http ltn12 mbox mime smtp socket ssl tp url
 SOCKET_DST = $(patsubst %, ../lua/socket/%.c, $(SOCKET_FILES))
 
-../lua/socket/%.c : ../../../external/luasocket/src/%.lua | $(HOST_LUA)
+../lua/socket/%.c : ../../../external/luasocket/src/%.lua
 	@mkdir -p ../lua/socket/
-	@../../../bin/mac/lua2c.sh $< ../lua/socket/. $(UPPER_CONFIG) $(HOST_LUA_DIR)
+	@../../../bin/mac/lua2c.sh $< ../lua/socket/. $(UPPER_CONFIG) ../../../bin/mac
 
 # aggregate target
 

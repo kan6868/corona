@@ -1,16 +1,14 @@
-#!/bin/bash -e
+#!/bin/sh -e
 
 path=`dirname $0`
 
 CLEAN=true
-PLUGINS=true
 config=Release
 
 while test $# != 0
 do
     case "$1" in
     -nc) CLEAN=false ;;
-    -np) PLUGINS=false ;;	# skip the engine for apps with C/C++ plugins
 	-d) config=Debug
     esac
     shift
@@ -18,7 +16,6 @@ done
 
 if [ "$CLEAN" = true ] ; then
     make clean config=$config
-    make clean config=$config OBJROOT=obj/plugins
 fi
 
 rm -rf "$path/webtemplate_build"
@@ -32,11 +29,6 @@ touch  "$path/assetsFolder/CORONA_FOLDER_PLACEHOLDER/zzz"
 
 "$path"/build_app.sh "$path/assetsFolder" "$path/webtemplate_build/coronaHtml5App.html" $config
 
-# webPackageApp.lua takes this engine instead if there are C/C++ plugins in the app
-if [ "$PLUGINS" = true ] ; then
-    SOLAR2D_PLUGIN_ENGINE=1 "$path"/build_app.sh "$path/assetsFolder" "$path/webtemplate_build/html-plugins/coronaHtml5App.html" $config
-fi
-
 rm -rf "$path/assetsFolder"
 
 
@@ -47,7 +39,6 @@ rm coronaHtml5App.html
 mkdir html
 mv coronaHtml5App.* html/
 rm html/coronaHtml5App.data
-rm -f html-plugins/coronaHtml5App.html html-plugins/coronaHtml5App.data
 cp ../template.webapp/emscripten.html html/index.html
 cp ../template.webapp/emscripten-debug.html html/index-debug.html
 cp ../template.webapp/emscripten-nosplash.html html/index-nosplash.html

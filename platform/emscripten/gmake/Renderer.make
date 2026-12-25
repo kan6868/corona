@@ -3,10 +3,6 @@ ifndef config
   config=Debug
 endif
 
-ifndef OBJROOT
-  OBJROOT=obj
-endif
-
 ifndef verbose
   SILENT = @
 endif
@@ -24,9 +20,9 @@ ifndef RESCOMP
 endif
 
 ifeq ($(config),Debug)
-  OBJDIR     = $(OBJROOT)/Debug/Renderer
+  OBJDIR     = obj/Debug/Renderer
   # TARGETDIR  = ../../../Build/gmake/bin/Debug
-  TARGETDIR  = $(OBJROOT)/Debug
+  TARGETDIR  = obj/Debug
   TARGET     = $(TARGETDIR)/libRenderer.a
   DEFINES   += -DRtt_DEBUG -DLUA_USE_APICHECK -DRtt_EMSCRIPTEN_ENV
   INCLUDES  += -I../../../librtt -I../system/include
@@ -48,9 +44,9 @@ ifeq ($(config),Debug)
 endif
 
 ifeq ($(config),Release)
-  OBJDIR     = $(OBJROOT)/Release/Renderer
+  OBJDIR     = obj/Release/Renderer
   # TARGETDIR  = ../../../Build/gmake/bin/Release
-  TARGETDIR  = $(OBJROOT)/Release
+  TARGETDIR  = obj/Release
   TARGET     = $(TARGETDIR)/libRenderer.a
   DEFINES   += -DNDEBUG -DRtt_EMSCRIPTEN_ENV
   INCLUDES  += -I../../../librtt -I../system/include
