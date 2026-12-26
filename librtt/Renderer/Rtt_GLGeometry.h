@@ -41,6 +41,7 @@ class GLGeometry : public GPUResource
         static void VertexAttribDivisor( GLuint index, GLuint divisor);
     
         bool StoredOnGPU() const { return !!fVBO; }
+        bool OwnsAttributeState() const { return !!fVAO; } // else what is enabled carries over to whatever is drawn next
     
         void SpliceVertexRateData( const Geometry::Vertex* vertexData, Geometry::Vertex* extendedVertexData, const FormatExtensionList * list, size_t & size );
     

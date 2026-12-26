@@ -439,10 +439,11 @@ namespace Rtt
 
 		std::string orientation;
 		std::string title;
+		std::string backend;
 
 		int w = 0;
 		int h = 0;
-		fRuntime->readSettings(&w, &h, &orientation, &title, &fMode);
+		fRuntime->readSettings(&w, &h, &orientation, &title, &fMode, &backend);
 
 		// get JS window size
 		int jsWindowWidth = jsContextGetWindowWidth();
@@ -540,14 +541,19 @@ namespace Rtt
 			SDL_SetWindowSize(fWindow, fWidth, fHeight);
 		}
 
+#if defined(EMSCRIPTEN)
+		// Go for WebGL 2, i.e. OpenGL ES 3, and make do with WebGL 1 otherwise. The former runs everything meant for the latter.
+		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, backend == "gles2" ? 2 : 3);
+		if (SDL_GL_CreateContext(fWindow) == NULL && backend != "gles2")
+		{
+			SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+			SDL_GL_CreateContext(fWindow);
+		}
+#else
 		SDL_GL_CreateContext(fWindow);
+#endif
 		SDL_GL_SetSwapInterval(1); // Enable vsync
 		fPlatform->setWindow(fWindow, fOrientation);
-
-#if defined(EMSCRIPTEN)
-		// Tell it to use OpenGL version 2.0
-		SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
-#endif
 
 #if defined(Rtt_EMSCRIPTEN_ENV) && defined( WIN32 )
 		glewExperimental = GL_TRUE;
@@ -1323,7 +1329,7 @@ namespace Rtt
 	}
 
 
-	void EmscriptenRuntime::readSettings(int* w, int* h, std::string* orientation, std::string* title, std::string* mode)
+	void EmscriptenRuntime::readSettings(int* w, int* h, std::string* orientation, std::string* title, std::string* mode, std::string* backend)
 	{
 		Rtt_ASSERT(w != NULL && h != NULL);
 
@@ -1377,6 +1383,23 @@ namespace Rtt
 						// next try settings from 'window' table
 						readTable(L, "window", w, h, title, mode);
 					}
+				}
+
+				// "gles2" sticks to WebGL 1
+				const char* tables[] = { "web", "html5" };
+				for (int i = 0; i < 2 && backend->empty(); i++)
+				{
+					lua_getfield(L, -1, tables[i]);
+					if (lua_istable(L, -1))
+					{
+						lua_getfield(L, -1, "backend");
+						if (lua_type(L, -1) == LUA_TSTRING)
+						{
+							*backend = lua_tostring(L, -1);
+						}
+						lua_pop(L, 1);
+					}
+					lua_pop(L, 1);
 				}
 			}
 			lua_pop(L, 1);		// remove settings

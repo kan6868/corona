@@ -331,6 +331,7 @@ settings =
 
 	web =
 	{
+		backend = "gles2",
 		defaultMode = "",
 		defaultViewWidth = 1,
 		defaultViewHeight = 1,

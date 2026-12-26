@@ -547,9 +547,10 @@ if "table" == type(buildSettings) then
 			edgeToEdge = buildSettings.android.edgeToEdge
 		end
 
-		-- Fetch the "backend" to render with. This is OpenGL unless set to one of these.
-		if buildSettings.android.backend == "wantVulkan" or buildSettings.android.backend == "requireVulkan" then
-			backend = buildSettings.android.backend
+		-- Fetch the "backend" to render with. This is OpenGL, of the newest version there is, unless set to one of these.
+		local wantedBackend = buildSettings.android.backend
+		if wantedBackend == "wantVulkan" or wantedBackend == "requireVulkan" or wantedBackend == "gles2" then
+			backend = wantedBackend
 		end
 
 		-- Fetch a flag indicating if Corona's FileContentProvider should provide public read-only access to files.
@@ -745,7 +746,7 @@ if edgeToEdge then
 end
 manifestKeys.USER_EDGE_TO_EDGE = stringBuffer
 
--- Create a meta-data tag for the rendering backend, only when it is not OpenGL.
+-- Create a meta-data tag for the rendering backend, only when it is not the default.
 stringBuffer = ""
 if backend then
 	stringBuffer = '<meta-data android:name="backend" android:value="' .. backend .. '" />'

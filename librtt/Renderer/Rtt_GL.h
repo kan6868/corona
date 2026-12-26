@@ -66,6 +66,10 @@ GPUResource::Handle NameToHandle( GLuint name );
 // Check for and log any reported OpenGL errors
 void GLCheckError( const char* file, int line );
 
+// Get the major version of the OpenGL ES context: 2, or 3 for the likes of WebGL 2. This is 0 for desktop OpenGL.
+// Newer contexts than the one asked for are fine, as they still accept everything written for OpenGL ES 2.
+int GLMajorVersionES();
+
 // Send the given message to the logging system
 void GLLogError( const char* message, const char* file, int line );
 

@@ -364,6 +364,24 @@ GLGeometry::SupportsInstancing()
     #endif
     #endif // !defined( Rtt_NXS_ENV )
 
+    #if defined( Rtt_OPENGLES ) && defined( Rtt_EGL )
+        // This is a standard part from OpenGL ES 3 on. In WebGL 2 the extensions above are even gone.
+        if (GLMajorVersionES() >= 3)
+        {
+            if (!GL_HAS_SUPPORT() || NULL == AttribDivisor)
+            {
+                DrawArrays = GL_GET_PROC( DrawArraysInstanced, );
+                DrawElements = GL_GET_PROC( DrawElementsInstanced, );
+                AttribDivisor = GL_GET_PROC( VertexAttribDivisor, );
+            }
+
+            if (NULL == Suffix)
+            {
+                Suffix = ""; // has ID, given the newer shading language: cf. GLProgram.cpp
+            }
+        }
+    #endif
+
         if (GL_HAS_SUPPORT())
         {
             sDrawArraysInstanced = DrawArrays;

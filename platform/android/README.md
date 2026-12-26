@@ -38,6 +38,14 @@ Native libraries can be built with ThinLTO. It is off by default:
 ./gradlew -Psolar2dLto=true ...
 ```
 
+## OpenGL ES 3
+
+Apps get an OpenGL ES 3 context, or OpenGL ES 2 on devices without it. Shaders and plugins written for OpenGL ES 2 work in both. To only ever ask for OpenGL ES 2:
+
+```lua
+settings = { android = { backend = "gles2" } }
+```
+
 ## Vulkan
 
 The native libraries can include the Vulkan backend. It is off by default:

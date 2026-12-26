@@ -11,6 +11,9 @@
 
 #include "Core/Rtt_Assert.h"
 
+#include <stdlib.h>
+#include <string.h>
+
 #if defined(_MSC_VER) && _MSC_VER < 1600
 	#ifdef  _WIN64
 	typedef unsigned __int64 uintptr_t;
@@ -41,6 +44,31 @@ GLuint HandleToName( GPUResource::Handle handle )
 GPUResource::Handle NameToHandle( GLuint name )
 {
 	return reinterpret_cast<void*>( static_cast<uintptr_t>( name ) );
+}
+
+int GLMajorVersionES()
+{
+#if defined( Rtt_OPENGLES )
+	// n.b. not remembered while there is no context, as in that case there is no string either
+	static int sVersion = 0;
+
+	if (0 == sVersion)
+	{
+		const char kPrefix[] = "OpenGL ES "; // e.g. "OpenGL ES 3.2 V@0502.0", or "OpenGL ES 3.0 (WebGL 2.0 ...)" in Emscripten
+		const char * version = reinterpret_cast< const char * >( glGetString( GL_VERSION ) );
+
+		if (version)
+		{
+			const char * number = strstr( version, kPrefix );
+
+			sVersion = number ? atoi( number + sizeof( kPrefix ) - 1 ) : 2;
+		}
+	}
+
+	return sVersion;
+#else
+	return 0;
+#endif
 }
 
 void GLCheckError( const char* file, int line )

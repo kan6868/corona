@@ -1,0 +1,7 @@
+settings =
+{
+	orientation = { default = "portrait", supported = { "portrait" } },
+	-- Set to "gles2" to ask for OpenGL ES 2 / WebGL 1 instead, as before.
+	-- android = { backend = "gles2" },
+	-- web = { backend = "gles2" },
+}

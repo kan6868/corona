@@ -27,6 +27,14 @@ Lua is built with link-time optimization, the rest of the engine with `-O2`. LTO
 about 6% bigger and doesn't make it faster. `SOLAR2D_LTO=0 ./build_template.sh` disables it for Lua too.
 Optimization level is set with `make OPTIMIZE=-O3`.
 
+## WebGL 2
+
+Apps run on WebGL 2, or on WebGL 1 in browsers without it. Shaders written for WebGL 1 work in both. To stay with WebGL 1:
+
+```lua
+settings = { web = { backend = "gles2" } }
+```
+
 ## C/C++ plugins
 See [plugin/README.md](plugin/README.md)
 

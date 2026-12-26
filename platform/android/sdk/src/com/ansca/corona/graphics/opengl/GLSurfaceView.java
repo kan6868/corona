@@ -469,7 +469,8 @@ public class GLSurfaceView extends SurfaceView implements SurfaceHolder.Callback
      * If
      * {@link #setEGLConfigChooser(EGLConfigChooser)} has been called, then the supplied
      * EGLConfigChooser is responsible for choosing an OpenGL ES 2.0-compatible config.
-     * @param version The EGLContext client version to choose. Use 2 for OpenGL ES 2.0
+     * @param version The EGLContext client version to choose. Use 2 for OpenGL ES 2.0,
+     * or 3 to have OpenGL ES 3.0 where possible and 2.0 elsewhere.
      */
     public void setEGLContextClientVersion(int version) {
         checkRenderThreadState();
@@ -778,13 +779,35 @@ public class GLSurfaceView extends SurfaceView implements SurfaceHolder.Callback
 
     private class DefaultContextFactory implements EGLContextFactory {
         private int EGL_CONTEXT_CLIENT_VERSION = 0x3098;
+        private static final int EGL_OPENGL_ES3_BIT = 0x40;
 
         public EGLContext createContext(EGL10 egl, EGLDisplay display, EGLConfig config) {
-            int[] attrib_list = {EGL_CONTEXT_CLIENT_VERSION, mEGLContextClientVersion,
+            int version = mEGLContextClientVersion;
+
+            /* Anything newer than OpenGL ES 2.0 is only a wish, so that devices without it do not lose out. */
+            if (version > 2) {
+                int[] renderable = new int[1];
+                if (egl.eglGetConfigAttrib(display, config, EGL10.EGL_RENDERABLE_TYPE, renderable)
+                        && (renderable[0] & EGL_OPENGL_ES3_BIT) != 0) {
+                    EGLContext context = createContext(egl, display, config, version);
+                    if (context != null && context != EGL10.EGL_NO_CONTEXT) {
+                        return context;
+                    }
+                    Log.w("DefaultContextFactory", "No OpenGL ES " + version + " context, using 2");
+                    egl.eglGetError(); /* Clears it. */
+                }
+                version = 2;
+            }
+
+            return createContext(egl, display, config, version);
+        }
+
+        private EGLContext createContext(EGL10 egl, EGLDisplay display, EGLConfig config, int version) {
+            int[] attrib_list = {EGL_CONTEXT_CLIENT_VERSION, version,
                     EGL10.EGL_NONE };
 
             return egl.eglCreateContext(display, config, EGL10.EGL_NO_CONTEXT,
-                    mEGLContextClientVersion != 0 ? attrib_list : null);
+                    version != 0 ? attrib_list : null);
         }
 
         public void destroyContext(EGL10 egl, EGLDisplay display,
@@ -897,7 +920,7 @@ public class GLSurfaceView extends SurfaceView implements SurfaceHolder.Callback
         protected int[] mConfigSpec;
 
         private int[] filterConfigSpec(int[] configSpec) {
-            if (mEGLContextClientVersion != 2) {
+            if (mEGLContextClientVersion < 2) {
                 return configSpec;
             }
             /* We know none of the subclasses define EGL_RENDERABLE_TYPE.

@@ -158,6 +158,7 @@ pushd $path > /dev/null
 		-s USE_SDL=2
 		-s ALLOW_MEMORY_GROWTH=1
 		-s INITIAL_MEMORY=128MB
+		-s MAX_WEBGL_VERSION=2
 		--js-library ../Rtt_PlatformWebAudioPlayer.js
 		--js-library ../Rtt_EmscriptenPlatform.js
 		--js-library ../Rtt_EmscriptenVideo.js

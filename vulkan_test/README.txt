@@ -12,6 +12,8 @@ linux/run.sh  Chay mot app bang OpenGL va Vulkan tren Linux hoac CI khong co car
               LAYERS=VK_LAYER_KHRONOS_validation bash ...              (kem kiem tra hop le)
 
 Android       app/AndroidResources/corona.gradle bat co -Psolar2dVulkan=true, nen khong can go co nay. Tu platform\android:
-              gradlew.bat :App:assembleDebug -PcoronaSrcDir=D:/corona_s2d/vulkan_test/app
+              gradlew.bat :App:processPluginsNoDownload :App:assembleDebug -PcoronaSrcDir=D:/corona_s2d/vulkan_test/app
+              Buoc processPluginsNoDownload dua build.settings vao manifest. Thieu no thi app chay bang OpenGL.
+              No ghi de platform/android/app/src/main/AndroidManifest.xml va strings.xml, dung commit hai file nay.
               File nay chi co tac dung khi engine duoc build tu source cung app. Build bang Simulator thi dung Corona.aar
               co san, nen phai build Corona.aar do voi -Psolar2dVulkan=true truoc.

@@ -77,7 +77,7 @@ namespace /*anonymous*/
     }
 
     // Check that the given program linked and log any errors
-    void CheckProgramLinkStatus( GLuint name, bool isVerbose )
+    bool CheckProgramLinkStatus( GLuint name, bool isVerbose )
     {
         GLint result;
         glGetProgramiv( name, GL_LINK_STATUS, &result );
@@ -101,6 +101,8 @@ namespace /*anonymous*/
 			}
 			delete[] infoLog;
 		}
+
+		return result != GL_FALSE;
 	}
 	
 	const char* kWireframeSource =
@@ -227,8 +229,13 @@ GLProgram::Bind( Program::Version version )
         }
     #endif
     
-    glUseProgram( data.fProgram );
-    GL_CHECK_ERROR();
+    // Drawing with a program that failed to link brings down some drivers. GLCommandBuffer leaves out those draws, and with
+    // the previous program still in place, uniforms meant for this one go nowhere.
+    if (data.fIsValid)
+    {
+        glUseProgram( data.fProgram );
+        GL_CHECK_ERROR();
+    }
 }
 
 bool
@@ -274,8 +281,260 @@ CountLines( const char **segments, int numSegments )
     return result;
 }
 
+#if defined( Rtt_OPENGLES )
+
+// These became part of the language itself in GLSL ES 3.00. In WebGL 2 that also means older shaders can no longer have them.
+static const char * const kStandardizedExtensions[] = {
+    "GL_OES_standard_derivatives", "GL_EXT_shader_texture_lod", "GL_EXT_frag_depth"
+};
+
+static const char kHeaderES3[] =
+    "#define SOLAR_OES_standard_derivatives 1\n" // names beginning with "GL_" are off limits
+    "#define SOLAR_EXT_shader_texture_lod 1\n"
+    "#define SOLAR_EXT_frag_depth 1\n";
+
+// What was built in under another name...
+static const char * const kRenamedES3[][2] = {
+    { "texture2D", "texture" },
+    { "textureCube", "texture" },
+    { "texture2DProj", "textureProj" },
+    { "texture2DLod", "textureLod" },
+    { "texture2DProjLod", "textureProjLod" },
+    { "textureCubeLod", "textureLod" },
+    { "texture2DLodEXT", "textureLod" },
+    { "texture2DProjLodEXT", "textureProjLod" },
+    { "textureCubeLodEXT", "textureLod" },
+    { "texture2DGradEXT", "textureGrad" },
+    { "texture2DProjGradEXT", "textureProjGrad" },
+    { "textureCubeGradEXT", "textureGrad" },
+    { "gl_FragDepthEXT", "gl_FragDepth" },
+    { "gl_FragColor", "solar_FragData[0]" },
+    { "gl_FragData", "solar_FragData" },
+    { "GL_OES_standard_derivatives", "SOLAR_OES_standard_derivatives" },
+    { "GL_EXT_shader_texture_lod", "SOLAR_EXT_shader_texture_lod" },
+    { "GL_EXT_frag_depth", "SOLAR_EXT_frag_depth" }
+};
+
+// ...and what was not, and so was free for shaders to use as names of their own.
+static const char * const kTakenInES3[] = {
+    "active", "case", "centroid", "coherent", "common", "filter", "layout", "noperspective", "partition", "patch",
+    "readonly", "resource", "restrict", "sample", "smooth", "subroutine", "uint", "uvec2", "uvec3", "uvec4", "writeonly",
+    "acosh", "asinh", "atanh", "cosh", "determinant", "inverse", "isinf", "isnan", "modf", "outerProduct", "round", "roundEven",
+    "sinh", "tanh", "transpose", "trunc",
+    "texelFetch", "texelFetchOffset", "texture", "textureGrad", "textureGradOffset", "textureLod", "textureLodOffset", "textureOffset",
+    "textureProj", "textureProjGrad", "textureProjGradOffset", "textureProjLod", "textureProjLodOffset", "textureProjOffset", "textureSize"
+};
+
+static bool
+IsIdentifierChar( char c )
+{
+    return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') || '_' == c;
+}
+
+static std::string
+ConvertIdentifierToES3( const std::string & name, bool isVertex )
+{
+    if (name == "attribute")
+    {
+        return "in";
+    }
+
+    if (name == "varying")
+    {
+        return isVertex ? "out" : "in";
+    }
+
+    for (const auto & pair : kRenamedES3)
+    {
+        if (name == pair[0])
+        {
+            return pair[1];
+        }
+    }
+
+    for (const char * taken : kTakenInES3)
+    {
+        if (name == taken)
+        {
+            return "solar_" + name;
+        }
+    }
+
+    return name;
+}
+
+// Shaders are written in GLSL ES 1.00, which any version of OpenGL ES accepts. Does this one need 3.00 to work?
+// n.b. outside of WebGL drivers go on offering these extensions
+static bool
+NeedsES3( const char * source )
+{
+#if !defined( Rtt_EMSCRIPTEN_ENV )
+    return false;
+#else
+    if (!source || GLMajorVersionES() < 3)
+    {
+        return false;
+    }
+
+    const char * extensions = (const char *)glGetString( GL_EXTENSIONS );
+
+    for (const char * name : kStandardizedExtensions)
+    {
+        if (strstr( source, name ) && !( extensions && strstr( extensions, name ) ))
+        {
+            return true;
+        }
+    }
+
+    return false;
+#endif
+}
+
+// Extensions have to be declared ahead of anything else, and some drivers do insist on it. Kernels, however, come after the shell.
+// This moves the declarations into a string of their own and leaves blank lines behind.
+static std::string
+ExtractExtensions( std::string & source )
+{
+    std::string extensions;
+    int depth = 0;
+
+    for (size_t pos = 0; pos < source.size(); )
+    {
+        size_t end = source.find( '\n', pos );
+
+        if (std::string::npos == end)
+        {
+            end = source.size();
+        }
+
+        size_t first = source.find_first_not_of( " \t", pos );
+
+        if (first < end && '#' == source[first])
+        {
+            size_t word = source.find_first_not_of( " \t", first + 1 );
+
+            if (0 == source.compare( word, 2, "if" ))
+            {
+                ++depth;
+            }
+
+            else if (0 == source.compare( word, 5, "endif" ))
+            {
+                --depth;
+            }
+
+            else if (0 == source.compare( word, 9, "extension" ))
+            {
+                std::string line = source.substr( first, end - first );
+                size_t nameStart = source.find_first_not_of( " \t", word + 9 ), nameEnd = nameStart;
+
+                while (nameEnd < end && IsIdentifierChar( source[nameEnd] ))
+                {
+                    ++nameEnd;
+                }
+
+                // Whatever the condition was, it most likely is about the extension being there.
+                if (depth > 0 && nameEnd > nameStart && nameStart < end)
+                {
+                    line = "#ifdef " + source.substr( nameStart, nameEnd - nameStart ) + "\n" + line + "\n#endif";
+                }
+
+                extensions += line + "\n";
+
+                source.erase( pos, end - pos );
+                end = pos;
+            }
+        }
+
+        pos = end + 1;
+    }
+
+    return extensions;
+}
+
+static std::string
+ConvertToES3( const std::string & source, const std::string & extensions, bool isVertex )
+{
+    std::string result( "#version 300 es\n" );
+
+    // Leave out what has become part of the language.
+    for (size_t pos = 0; pos < extensions.size(); )
+    {
+        size_t end = extensions.find( '\n', pos ) + 1;
+        std::string line = extensions.substr( pos, end - pos );
+        bool isStandard = false;
+
+        for (const char * name : kStandardizedExtensions)
+        {
+            isStandard = isStandard || ( std::string::npos != line.find( "extension" ) && std::string::npos != line.find( name ) );
+        }
+
+        result += isStandard ? "\n" : line;
+        pos = end;
+    }
+
+    result += kHeaderES3;
+
+    if (!isVertex)
+    {
+        result += "out mediump vec4 solar_FragData[1];\n";
+    }
+
+    result += "#line 1\n"; // have errors refer to the same lines as ever
+
+    bool isLineStart = true;
+
+    for (size_t pos = 0; pos < source.size(); )
+    {
+        char c = source[pos];
+
+        if (isLineStart && '#' == c)
+        {
+            size_t word = source.find_first_not_of( " \t", pos + 1 );
+
+            if (std::string::npos != word && 0 == source.compare( word, 7, "version" ))
+            {
+                pos = source.find( '\n', pos ); // leave the newline
+
+                if (std::string::npos == pos)
+                {
+                    break;
+                }
+
+                continue;
+            }
+        }
+
+        if (IsIdentifierChar( c ))
+        {
+            size_t end = pos + 1;
+
+            while (end < source.size() && IsIdentifierChar( source[end] ))
+            {
+                ++end;
+            }
+
+            result += ConvertIdentifierToES3( source.substr( pos, end - pos ), isVertex );
+            pos = end;
+            isLineStart = false;
+        }
+
+        else
+        {
+            result += c;
+            isLineStart = '\n' == c || (isLineStart && (' ' == c || '\t' == c));
+
+            ++pos;
+        }
+    }
+
+    return result;
+}
+
+#endif
+
 static void
-SetShaderSource( GLuint shader, CoronaShellTransformParams & params, const CoronaShellTransform * xform, void * userData, void * key )
+SetShaderSource( GLuint shader, CoronaShellTransformParams & params, const CoronaShellTransform * xform, void * userData, void * key, bool useES3 )
 {
     const char ** strings = params.sources, ** old = strings;
 
@@ -291,7 +550,37 @@ SetShaderSource( GLuint shader, CoronaShellTransformParams & params, const Coron
         }
     }
 
-    glShaderSource( shader, params.nsources, strings, NULL );
+#if defined( Rtt_OPENGLES )
+    std::string combined;
+
+    for (U32 i = 0; i < params.nsources; ++i)
+    {
+        combined += strings[i] ? strings[i] : "";
+    }
+
+    std::string extensions = ExtractExtensions( combined );
+
+    if (useES3)
+    {
+        combined = ConvertToES3( combined, extensions, 0 == strcmp( params.type, "vertex" ) );
+    }
+
+    else if (!extensions.empty() && 0 != combined.compare( 0, 8, "#version" ))
+    {
+        combined = extensions + "#line 1\n" + combined; // have errors refer to the same lines as ever
+    }
+
+    if (useES3 || !extensions.empty())
+    {
+        const char * source = combined.c_str();
+
+        glShaderSource( shader, 1, &source, NULL );
+    }
+    else
+#endif
+    {
+        glShaderSource( shader, params.nsources, strings, NULL );
+    }
 
     if (xform && xform->finish)
     {
@@ -426,6 +715,23 @@ GLProgram::UpdateShaderSource( Program* program, Program::Version version, Versi
         spaceData = space.data();
     }
 
+    // Both of the shaders have to be in the same version of the language.
+    bool useES3 = false;
+
+#if defined( Rtt_OPENGLES )
+    if (NeedsES3( program->GetVertexShaderSource() ) || NeedsES3( program->GetFragmentShaderSource() ))
+    {
+        useES3 = true;
+    }
+
+    else if (shaderResource->GetExtensionList() && shaderResource->GetExtensionList()->IsInstanced())
+    {
+        const char * idSuffix = GLGeometry::InstanceIDSuffix();
+
+        useES3 = idSuffix && '\0' == *idSuffix; // gl_InstanceID
+    }
+#endif
+
     // Vertex shader.
     {
         const char * extendedSources[7] = {}, * extendedHints[8] = {};
@@ -521,7 +827,7 @@ GLProgram::UpdateShaderSource( Program* program, Program::Version version, Versi
             params.nsources = nsources;
         }
         
-        SetShaderSource( data.fVertexShader, params, shellTransform, spaceData, shellTransformKey );
+        SetShaderSource( data.fVertexShader, params, shellTransform, spaceData, shellTransformKey, useES3 );
     }
 
     // Fragment shader.
@@ -534,7 +840,7 @@ GLProgram::UpdateShaderSource( Program* program, Program::Version version, Versi
         params.sources = shader_source;
         params.nsources = sizeof(shader_source) / sizeof(shader_source[0]);
         
-        SetShaderSource( data.fFragmentShader, params, shellTransform, spaceData, shellTransformKey );
+        SetShaderSource( data.fFragmentShader, params, shellTransform, spaceData, shellTransformKey, useES3 );
     }
 #endif
 }
@@ -615,8 +921,13 @@ GLProgram::Update( Program::Version version, VersionData& data )
     GL_CHECK_ERROR();
 
     glLinkProgram( data.fProgram );
-    CheckProgramLinkStatus( data.fProgram, isVerbose );
+    data.fIsValid = CheckProgramLinkStatus( data.fProgram, isVerbose );
     GL_CHECK_ERROR();
+
+    if (!data.fIsValid)
+    {
+        return;
+    }
 #endif
 
     data.fUniformLocations[Uniform::kViewProjectionMatrix] = glGetUniformLocation( data.fProgram, "u_ViewProjectionMatrix" );
@@ -673,6 +984,7 @@ GLProgram::Reset( VersionData& data )
     }
     
     data.fHeaderNumLines = 0;
+    data.fIsValid = true;
 }
 
 GLExtraUniforms::GLExtraUniforms()

@@ -952,6 +952,7 @@ GLCommandBuffer::Execute( bool measureGPU )
     Geometry::Vertex* instancingData = NULL;
     U32 currentAttributeCount = 0, instanceCount = 0;
     bool clearingDepth = false, clearingStencil = false;
+    bool canDraw = true;
 
 	SetDidUseTime( false );
 
@@ -1052,6 +1053,7 @@ GLCommandBuffer::Execute( bool measureGPU )
                 GLProgram* program = Read<GLProgram*>();
 
                 program->Bind( fCurrentDrawVersion );
+                canDraw = program->IsValid( fCurrentDrawVersion );
  
                 program->GetExtraUniformsInfo( fCurrentDrawVersion, extraUniforms );
 
@@ -1106,7 +1108,7 @@ GLCommandBuffer::Execute( bool measureGPU )
                 FormatExtensionList list = FormatExtensionList::FromArrays( groupArr, attributeArr );
 
                 // Bring the enabled arrays into agreement.
-                if (!geometry->StoredOnGPU())
+                if (!geometry->OwnsAttributeState())
                 {
                     if (currentAttributeCount > fullCount)
                     {
@@ -1347,7 +1349,11 @@ GLCommandBuffer::Execute( bool measureGPU )
                 GLenum mode = Read<GLenum>();
                 GLint offset = Read<GLint>();
                 GLsizei count = Read<GLsizei>();
-                if (0 == instanceCount)
+                if (!canDraw)
+                {
+                    instanceCount = 0;
+                }
+                else if (0 == instanceCount)
                 {
                     glDrawArrays( mode, offset, count );
                     DEBUG_PRINT( "Draw: mode=%i, offset=%i, count=%i", mode, offset, count );
@@ -1364,7 +1370,11 @@ GLCommandBuffer::Execute( bool measureGPU )
             {
                 GLenum mode = Read<GLenum>();
                 GLsizei count = Read<GLsizei>();
-                if (0 == instanceCount)
+                if (!canDraw)
+                {
+                    instanceCount = 0;
+                }
+                else if (0 == instanceCount)
                 {
                     glDrawElements( mode, count, GL_UNSIGNED_SHORT, NULL );
                     DEBUG_PRINT( "Draw indexed: mode=%i, count=%i", mode, count );

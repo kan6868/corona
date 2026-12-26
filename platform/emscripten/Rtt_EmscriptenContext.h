@@ -48,7 +48,7 @@ namespace Rtt
 			{
 			}
 
-			void readSettings(int* w, int* h, std::string* orientation, std::string* title, std::string* mode);
+			void readSettings(int* w, int* h, std::string* orientation, std::string* title, std::string* mode, std::string* backend);
 			bool readTable(lua_State *L, const char* name, int* w, int* h, std::string* title, std::string* mode) const;
 	};
 

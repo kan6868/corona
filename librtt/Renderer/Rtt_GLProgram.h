@@ -60,6 +60,7 @@ class GLProgram : public GPUResource
 		}
 
 		bool UsesTime ( Program::Version version, bool includeDelta ) const;
+		bool IsValid( Program::Version version ) const { return fData[version].fIsValid; }
 
 	private:
 		// To make custom shader code work seamlessly with masking, multiple
@@ -75,6 +76,7 @@ class GLProgram : public GPUResource
 			
 			// Metadata
 			int fHeaderNumLines;
+			bool fIsValid; // false once linking has failed
 
 			bool HasTotalTime() const { return -1 != fUniformLocations[Uniform::kTotalTime]; }
 			bool HasDeltaTime() const { return -1 != fUniformLocations[Uniform::kDeltaTime]; }

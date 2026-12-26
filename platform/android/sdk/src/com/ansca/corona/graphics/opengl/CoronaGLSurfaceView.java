@@ -59,6 +59,7 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 	 * Creates a new surface used to render Corona's content.
 	 * @param context Reference to the context. Cannot be null.
 	 * @param backend Set to "wantVulkan" or "requireVulkan" to render with Vulkan, where the former falls back to OpenGL.
+	 *                Set to "gles2" to not ask for a newer version of OpenGL ES.
 	 *                Anything else, including null, means OpenGL.
 	 */
 	public CoronaGLSurfaceView(android.content.Context context, com.ansca.corona.CoronaRuntime runtime, boolean isCoronaKit, boolean wantsDepthBuffer, boolean wantsStencilBuffer, String backend) {
@@ -143,8 +144,8 @@ public class CoronaGLSurfaceView extends GLSurfaceView {
 			}
 		};
 
-		// Set up rendering system to use OpenGL ES 2.0.
-		setEGLContextClientVersion(2);
+		// Set up rendering system to use OpenGL ES 3.0, or 2.0 on devices without it. The former runs everything meant for the latter.
+		setEGLContextClientVersion("gles2".equals(backend) ? 2 : 3);
 
 		// Set up OpenGL to render with a 32-bit color depth. (The default is 16-bit.)
 		// This must be done before setting the renderer below.

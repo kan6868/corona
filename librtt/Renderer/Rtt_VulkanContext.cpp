@@ -224,7 +224,7 @@ VulkanContext::~VulkanContext()
 #ifdef Rtt_DEBUG
     auto func = ( PFN_vkDestroyDebugUtilsMessengerEXT ) vkGetInstanceProcAddr( fInstance, "vkDestroyDebugUtilsMessengerEXT" );
 
-    if (func)
+    if (func && VK_NULL_HANDLE != fDebugMessenger)
     {
         func( fInstance, fDebugMessenger, fAllocator );
     }
@@ -1038,10 +1038,15 @@ MakeInstance( VkApplicationInfo * appInfo, const std::vector< const char * > & s
 	vkEnumerateInstanceExtensionProperties( NULL, &extensionCount, extensionProps.data() );
 
 #ifdef Rtt_DEBUG
-	extensions.push_back( VK_EXT_DEBUG_UTILS_EXTENSION_NAME );
+	// Desktop loaders always have this one, but on Android it only comes along with the validation layers.
+	optional.push_back( VK_EXT_DEBUG_UTILS_EXTENSION_NAME );
 #endif
 
 	CollectExtensions( extensions, optional, extensionProps );
+
+#ifdef Rtt_DEBUG
+	const bool hasDebugUtils = FindString( extensions.begin(), extensions.end(), VK_EXT_DEBUG_UTILS_EXTENSION_NAME, StringIdentity );
+#endif
 
 	createInfo.enabledExtensionCount = extensions.size();
 	createInfo.ppEnabledExtensionNames = extensions.data();
@@ -1091,28 +1096,32 @@ MakeInstance( VkApplicationInfo * appInfo, const std::vector< const char * > & s
 	debugCreateInfo.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT;
 	debugCreateInfo.pfnUserCallback = DebugCallback;
 
-	createInfo.pNext = &debugCreateInfo;
+	if (hasDebugUtils)
+	{
+		createInfo.pNext = &debugCreateInfo;
+	}
 #endif
 	VkInstance instance = VK_NULL_HANDLE;
 
-	if (ok && vkCreateInstance( &createInfo, allocator, &instance ) != VK_SUCCESS)
-	{
-		Rtt_TRACE_SIM(( "ERROR: Failed to create instance!\n" ));
+	VkResult result = vkCreateInstance( &createInfo, allocator, &instance );
 
+	if (result != VK_SUCCESS)
+	{
+		Rtt_LogException( "Vulkan: failed to create instance (%i)\n", result );
+
+		instance = VK_NULL_HANDLE;
 		ok = false;
 	}
 #ifdef Rtt_DEBUG
-	if (ok && debugMessenger)
+	if (ok && debugMessenger && hasDebugUtils)
 	{
 		auto func = ( PFN_vkCreateDebugUtilsMessengerEXT ) vkGetInstanceProcAddr( instance, "vkCreateDebugUtilsMessengerEXT" );
 
 		if (!func || func( instance, &debugCreateInfo, allocator, debugMessenger ) != VK_SUCCESS)
 		{
-			Rtt_TRACE_SIM(( "ERROR: Failed to create debug messenger!\n" ));
+			Rtt_TRACE_SIM(( "WARNING: Failed to create debug messenger!\n" )); // not worth giving up over
 
-			vkDestroyInstance( instance, allocator );
-
-			instance = VK_NULL_HANDLE;
+			*debugMessenger = VK_NULL_HANDLE;
 		}
 	}
 #endif
@@ -1179,6 +1188,8 @@ IsSuitableDevice( VkPhysicalDevice device, VkSurfaceKHR surface, Queues & queues
 
 	if (!queues.isComplete())
 	{
+		Rtt_LogException( "Vulkan: the GPU cannot draw to this window\n" );
+
 		return false;
 	}
 
@@ -1196,6 +1207,8 @@ IsSuitableDevice( VkPhysicalDevice device, VkSurfaceKHR surface, Queues & queues
 
 	if (extensions.size() != required.size())
 	{
+		Rtt_LogException( "Vulkan: the GPU lacks %s or %s\n", required[0], required[1] );
+
 		return false;
 	}
 
@@ -1204,7 +1217,14 @@ IsSuitableDevice( VkPhysicalDevice device, VkSurfaceKHR surface, Queues & queues
 	vkGetPhysicalDeviceSurfaceFormatsKHR( device, surface, &formatCount, NULL );
 	vkGetPhysicalDeviceSurfacePresentModesKHR( device, surface, &presentModeCount, NULL );
 
-	return formatCount != 0U && presentModeCount != 0U;
+	if (0U == formatCount || 0U == presentModeCount)
+	{
+		Rtt_LogException( "Vulkan: no surface formats (%u) or present modes (%u)\n", formatCount, presentModeCount );
+
+		return false;
+	}
+
+	return true;
 }
 
 static std::tuple< VkPhysicalDevice, Queues, VulkanContext::DeviceDetails >
@@ -1216,7 +1236,7 @@ ChoosePhysicalDevice( VkInstance instance, VkSurfaceKHR surface )
 
 	if (0U == deviceCount)
 	{
-		Rtt_TRACE_SIM(( "ERROR: Failed to find GPUs with Vulkan support!" ));
+		Rtt_LogException( "Vulkan: found no GPU with support for it\n" );
 
 		return std::make_tuple( VkPhysicalDevice( VK_NULL_HANDLE ), Queues(), VulkanContext::DeviceDetails{} );
 	}
@@ -1331,14 +1351,16 @@ MakeLogicalDevice( VkPhysicalDevice physicalDevice, const std::vector< uint32_t 
 
 	VkDevice device;
 
-	if (VK_SUCCESS == vkCreateDevice( physicalDevice, &createDeviceInfo, allocator, &device ))
+	VkResult result = vkCreateDevice( physicalDevice, &createDeviceInfo, allocator, &device );
+
+	if (VK_SUCCESS == result)
 	{
 		return device;
 	}
 
 	else
 	{
-		Rtt_TRACE_SIM(( "ERROR: Failed to create logical device!" ));
+		Rtt_LogException( "Vulkan: failed to create device (%i)\n", result );
 
 		return VK_NULL_HANDLE;
 	}
@@ -1388,7 +1410,7 @@ CreateSurface( VkInstance instance, const VulkanSurfaceParams & params, const Vk
 
 	if (!ok)
 	{
-		Rtt_TRACE_SIM(( "ERROR: Failed to create window surface!" ));
+		Rtt_LogException( "Vulkan: failed to create window surface\n" );
 
 		return VK_NULL_HANDLE;
 	}
@@ -1499,6 +1521,11 @@ VulkanContext::PopulatePreSwapchainDetails( VulkanContext & context, const Vulka
 	#endif
 
 		instance = MakeInstance( &appInfo, surfaceExtensions, allocator, &messenger );
+	}
+
+	else
+	{
+		Rtt_LogException( "Vulkan: found no library for it on this device\n" );
 	}
 
 	bool ok = false;
